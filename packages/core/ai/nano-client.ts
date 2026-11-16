@@ -27,6 +27,7 @@ import {
   type ModelOutputForDecision
 } from './decision-model.js';
 import type { ActionPayload, DOMElementCandidate, DOMSnapshot, DecisionModelOutput } from '../types.js';
+import { candidateText } from './decision-head.js';
 
 export { browserDecision };
 export type { KevinModelConfig, KevinModelTask, KevinModelDtype, KevinModelDevice, KevinFileConfig, ModelRef };
@@ -104,10 +105,6 @@ export interface NanoClientOptions {
   onProgress?: (progress: any) => void;
   decisionRunner?: any;
   transport?: InferenceTransport;
-}
-
-function candidateText(c: DOMElementCandidate): string {
-  return [c.text, c.ariaLabel, c.name, c.placeholder, c.title].filter(Boolean).join(' ').slice(0, 200);
 }
 
 function buildDecisionPrompt(
