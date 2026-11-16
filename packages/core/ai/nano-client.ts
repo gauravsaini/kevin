@@ -27,7 +27,18 @@ import {
   type ModelOutputForDecision
 } from './decision-model.js';
 import type { ActionPayload, DOMElementCandidate, DOMSnapshot, DecisionModelOutput } from '../types.js';
-import { candidateText } from './decision-head.js';
+import {
+  candidateText,
+  embeddedText,
+  buildCandidateFeatures,
+  loadHeadSession,
+  runHead,
+  HEAD_ACTION_ORDER,
+  HEAD_DEFAULT_ALPHA,
+  HEAD_EMBEDDING_DIM,
+  HEAD_MAX_CANDIDATES
+} from './decision-head.js';
+import { EmbeddingCache, embeddingCacheNamespace, candidateCacheKey } from './embedding-cache.js';
 
 export { browserDecision };
 export type { KevinModelConfig, KevinModelTask, KevinModelDtype, KevinModelDevice, KevinFileConfig, ModelRef };
@@ -88,6 +99,17 @@ export interface InferenceTransport {
   infer(req: InferRequest): Promise<InferResponse>;
 }
 
+export interface HeadOptions {
+  /** Enable the decision head. Default false (head OFF unless enabled here or via KEVIN_HEAD=1). */
+  enabled?: boolean;
+  /** Path to the head ONNX file. Default: models/kevin-head-v1/head_fp32.onnx (cwd-relative). */
+  modelPath?: string;
+  /** Blend weight for both blends. Default 0.7. */
+  alpha?: number;
+  /** ONNX execution device. Default 'cpu'. */
+  device?: string;
+}
+
 export interface NanoClientOptions {
   /** Preferred: any HF id or full config (string shorthand or object). */
   model?: ModelRef;
@@ -105,6 +127,11 @@ export interface NanoClientOptions {
   onProgress?: (progress: any) => void;
   decisionRunner?: any;
   transport?: InferenceTransport;
+  /**
+   * Decision-head options (Phase 1). The head is OFF by default: it runs
+   * only when `head.enabled` is true or the KEVIN_HEAD=1 env override is set.
+   */
+  head?: HeadOptions;
 }
 
 function buildDecisionPrompt(
@@ -120,6 +147,30 @@ function buildDecisionPrompt(
   ].filter(Boolean).join('\n');
 }
 
+/**
+ * Head enablement: the KEVIN_HEAD=1 env override wins over options (it is
+ * an override, so it enables the head even when options.head.enabled is
+ * false); otherwise options.head.enabled decides. Off by default.
+ */
+function isHeadEnabled(head?: HeadOptions): boolean {
+  try {
+    if (typeof process !== 'undefined' && (process as any)?.env?.KEVIN_HEAD === '1') return true;
+  } catch {
+    // No process env (browser): fall through to options.
+  }
+  return head?.enabled === true;
+}
+
+/**
+ * Configured head blend weight: finite numbers only, else the default.
+ * Deliberately NOT clamped: telemetry reports the CONFIGURED weight, and
+ * fuseHeadScores clamps for the math.
+ */
+function resolveHeadAlpha(head?: HeadOptions): number {
+  const a = head?.alpha;
+  return typeof a === 'number' && Number.isFinite(a) ? a : HEAD_DEFAULT_ALPHA;
+}
+
 export class NanoClient {
   public generator: any;
   public modelId: string;
@@ -128,6 +179,8 @@ export class NanoClient {
   public onProgress: (progress: any) => void;
   public decisionRunner?: any;
   public transport?: InferenceTransport;
+  public headOptions?: HeadOptions;
+  public embeddingCache: EmbeddingCache;
 
   constructor(options: NanoClientOptions = {}) {
     this.generator = null;
@@ -147,6 +200,10 @@ export class NanoClient {
     this.mode = options.mode || 'decision';
     this.onProgress = options.onProgress || (() => {});
     this.decisionRunner = options.decisionRunner;
+    this.headOptions = options.head;
+    this.embeddingCache = new EmbeddingCache(
+      embeddingCacheNamespace(this.modelId, this.modelConfig.revision || 'main')
+    );
   }
 
   async checkAvailability(): Promise<{ available: boolean; reason?: string; adapter?: any }> {
@@ -270,6 +327,101 @@ export class NanoClient {
   }
 
   /**
+   * Decision-head inference (Phase 1): embed the goal + first-20
+   * candidates (embedding cache + ONE batched pipeline call for misses),
+   * build the 16-dim features, run the head graph, and return id-joined
+   * head logits. Throws on any head failure (load error, inference error,
+   * no candidates) — the caller falls back to pure heuristics and records
+   * the failure in telemetry. Never returns partial head fields.
+   */
+  async runHeadInference(
+    userCommand: string,
+    pageContext: { url?: string; title?: string } = {},
+    candidates: DOMElementCandidate[] = []
+  ): Promise<ModelOutputForDecision> {
+    void pageContext;
+    const headOpts = this.headOptions;
+    const alpha = resolveHeadAlpha(headOpts);
+    const modelPath = headOpts?.modelPath || 'models/kevin-head-v1/head_fp32.onnx';
+    // First 20 in elements (DOM) order — the training truncation rule.
+    const embedded = candidates.slice(0, HEAD_MAX_CANDIDATES);
+    if (embedded.length === 0) {
+      throw new Error('head inference requires at least one candidate');
+    }
+    // Load the head session FIRST (fail fast on a bad model path, before
+    // paying for embeddings).
+    const session = await loadHeadSession(modelPath, { device: headOpts?.device });
+
+    // Embeddings: cache lookup first, then ONE batched pipeline call for
+    // all misses (goal first if missing, then candidates in DOM order),
+    // with the canonical call from scripts/prepare_head_data.mjs.
+    const goalVec = this.embeddingCache.getGoal(userCommand);
+    const texts: string[] = [];
+    const missKinds: Array<'goal' | number> = [];
+    if (!goalVec) {
+      texts.push(userCommand);
+      missKinds.push('goal');
+    }
+    const candVecs: Array<Float32Array | undefined> = embedded.map((c) =>
+      this.embeddingCache.getCandidate(candidateCacheKey(embeddedText(c), c.tag, c.role))
+    );
+    embedded.forEach((c, i) => {
+      if (!candVecs[i]) {
+        texts.push(embeddedText(c));
+        missKinds.push(i);
+      }
+    });
+    if (texts.length > 0) {
+      const pipe = await this.getSession();
+      const out = await pipe(texts, { pooling: 'mean', normalize: true });
+      const data = out && typeof out.tolist === 'function' ? out.tolist() : out;
+      // A single-text call may return a rank-1 [384] row; normalize to rows.
+      const rows: number[][] = Array.isArray(data?.[0]) ? data : [data];
+      if (rows.length !== texts.length) {
+        throw new Error(`head embedding batch returned ${rows.length} vectors for ${texts.length} texts`);
+      }
+      rows.forEach((row, j) => {
+        if (!Array.isArray(row) || row.length !== HEAD_EMBEDDING_DIM) {
+          throw new Error(`head embedding row ${j} has bad shape`);
+        }
+        const vec = Float32Array.from(row);
+        const kind = missKinds[j];
+        if (kind === 'goal') {
+          this.embeddingCache.setGoal(userCommand, vec);
+        } else {
+          const c = embedded[kind];
+          this.embeddingCache.setCandidate(candidateCacheKey(embeddedText(c), c.tag, c.role), vec);
+          candVecs[kind] = vec;
+        }
+      });
+    }
+    const goalEmb = goalVec || this.embeddingCache.getGoal(userCommand);
+    if (!goalEmb) throw new Error('head embedding produced no goal vector');
+    const candEmbs: Float32Array[] = [];
+    for (let i = 0; i < embedded.length; i++) {
+      const v = candVecs[i];
+      if (!v) throw new Error(`head embedding produced no vector for candidate ${i}`);
+      candEmbs.push(v);
+    }
+    // Features: index is the DOM-order index, count is the EMBEDDED count
+    // (D-L4-1) — mirror training exactly.
+    const feats = embedded.map((c, i) => buildCandidateFeatures(c, userCommand, i, embedded.length));
+    const { candLogits, actionLogits } = await runHead(session, { goalEmb, candEmbs, feats });
+    const headCandidateLogits = embedded.map((c, i) => ({ id: c.id, logit: candLogits[i] }));
+    const headActionLogits: Record<string, number> = {};
+    HEAD_ACTION_ORDER.forEach((action, i) => {
+      headActionLogits[action] = actionLogits[i];
+    });
+    return {
+      task: 'feature-extraction+head',
+      headCandidateLogits,
+      headActionLogits,
+      headAlpha: alpha,
+      raw: { embedded: embedded.length }
+    };
+  }
+
+  /**
    * Plans action asynchronously: WebGPU runner → real pipeline weights →
    * heuristic fallback. Never throws on model failure.
    */
@@ -279,6 +431,59 @@ export class NanoClient {
     candidates: DOMElementCandidate[] = [],
     questions: Record<string, any> | null = null
   ): Promise<DecisionModelOutput> {
+    // Head path FIRST when enabled (Phase 1). Any head error falls through
+    // to the existing decisionRunner → pipeline → heuristic chain below,
+    // with the failure recorded in telemetry (head.used=false).
+    let headError: { cause: string; latencyMs: number } | null = null;
+    const headAlpha = resolveHeadAlpha(this.headOptions);
+    const withHeadError = (result: DecisionModelOutput): DecisionModelOutput => {
+      if (!headError) return result;
+      return {
+        ...result,
+        telemetry: {
+          ...result.telemetry,
+          head: { used: false, alpha: headAlpha, latencyMs: headError.latencyMs, fallbackCause: headError.cause }
+        }
+      };
+    };
+    if (isHeadEnabled(this.headOptions)) {
+      const headStart = Date.now();
+      try {
+        const modelOutput = await this.runHeadInference(userCommand, pageContext, candidates);
+        const decision = browserDecision({
+          state: {
+            goal: userCommand,
+            url: pageContext?.url || '',
+            title: pageContext?.title || '',
+            elements: candidates
+          },
+          questions,
+          model: { ...this.modelConfig },
+          modelOutput,
+          modelTask: modelOutput.task
+        });
+        const validation = validateAction(decision.action);
+        const pipe = this.generator;
+        const latencyMs = Date.now() - headStart;
+        return {
+          answers: decision.answers,
+          action: validation.valid && validation.action ? validation.action : decision.action,
+          telemetry: {
+            ...decision.telemetry,
+            model: pipe?.__kevinModelId || this.modelId,
+            family: 'bge-head',
+            task: 'feature-extraction+head',
+            weightsFused: true,
+            device: pipe?.__kevinDevice,
+            dtype: pipe?.__kevinDtype,
+            head: { used: true, alpha: headAlpha, ...(decision.telemetry.head || {}), latencyMs }
+          }
+        };
+      } catch (err: any) {
+        headError = { cause: String(err?.message || err), latencyMs: Date.now() - headStart };
+      }
+    }
+
     if (this.decisionRunner && typeof this.decisionRunner.score === 'function') {
       try {
         const res = await this.decisionRunner.score(
@@ -286,7 +491,7 @@ export class NanoClient {
           userCommand
         );
         if (res && res.action) {
-          return {
+          return withHeadError({
             answers: res.answers || {},
             action: res.action,
             telemetry: {
@@ -299,7 +504,7 @@ export class NanoClient {
               provider: res.provider || 'webgpu',
               adapter: res.adapter
             }
-          };
+          });
         }
       } catch {}
     }
@@ -322,7 +527,7 @@ export class NanoClient {
         modelTask: modelOutput.task
       });
       const validation = validateAction(decision.action);
-      return {
+      return withHeadError({
         answers: decision.answers,
         action: validation.valid && validation.action ? validation.action : decision.action,
         telemetry: {
@@ -332,11 +537,11 @@ export class NanoClient {
           device: pipe?.__kevinDevice,
           dtype: pipe?.__kevinDtype
         }
-      };
+      });
     } catch {
       // Offline / no-GPU / download failure → deterministic fallback.
     }
-    return this.planDecision(userCommand, pageContext, candidates, questions);
+    return withHeadError(this.planDecision(userCommand, pageContext, candidates, questions));
   }
 
   /**

@@ -65,6 +65,28 @@ export const SUPPORTED_DECISION_MODELS: Record<string, DecisionModelSpec> = {
     contract: '/v1/systemone',
     pipelineTag: 'text-classification',
     localBundle: 'models/jaredpalmer_kev-0.6b_onnx'
+  },
+  // Phase 1 decision-head embedder (pinned q8 bundle). localBundle is
+  // 'models' (NOT 'models/bge-small-en-v1.5'): the bundle lives at
+  // models/Xenova/bge-small-en-v1.5/, resolved under the models dir.
+  'bge-small-en-v1.5': {
+    id: 'Xenova/bge-small-en-v1.5',
+    name: 'bge-small-en-v1.5',
+    family: 'bge',
+    baseModel: 'BAAI/bge-small-en-v1.5',
+    contract: 'feature-extraction',
+    pipelineTag: 'feature-extraction',
+    localBundle: 'models'
+  },
+  // Fallback embedder registry entry (D-L5-7): no localBundle — no local
+  // bundle exists, so loads fall back to the remote Hub copy.
+  'minilm-l6-v2': {
+    id: 'Xenova/all-MiniLM-L6-v2',
+    name: 'minilm-l6-v2',
+    family: 'minilm',
+    baseModel: 'sentence-transformers/all-MiniLM-L6-v2',
+    contract: 'feature-extraction',
+    pipelineTag: 'feature-extraction'
   }
 };
 

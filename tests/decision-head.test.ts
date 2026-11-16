@@ -1,0 +1,567 @@
+import { test } from 'node:test';
+import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  candidateText,
+  embeddedText,
+  buildCandidateFeatures,
+  loadHeadSession,
+  runHead,
+  fuseHeadScores,
+  HEAD_ACTION_ORDER,
+  HEAD_DEFAULT_ALPHA,
+  _resetHeadSessionsForTest
+} from '../packages/core/ai/decision-head.js';
+import { tokenize, getTermFreq, computeSimilarity } from '../packages/core/perception/decision-engine.js';
+import { browserDecision, describeModel } from '../packages/core/ai/decision-model.js';
+import { lookupDecisionModel, _resetForTest as resetModelLoader } from '../packages/core/ai/model-loader.js';
+import { NanoClient } from '../packages/core/ai/nano-client.js';
+import {
+  EmbeddingCache,
+  embeddingCacheNamespace,
+  candidateCacheKey,
+  hashCacheKey
+} from '../packages/core/ai/embedding-cache.js';
+
+const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const headOnnxPath = path.join(repoRoot, 'models', 'kevin-head-v1', 'head_fp32.onnx');
+const embedderOnnxPath = path.join(repoRoot, 'models', 'Xenova', 'bge-small-en-v1.5', 'onnx', 'model_quantized.onnx');
+const hasHeadOnnx = fs.existsSync(headOnnxPath);
+const hasEmbedder = fs.existsSync(embedderOnnxPath);
+
+// Independent softmax for expected-value computation (verifies wiring,
+// not the math library: id-join, masking, thresholds, alpha application).
+function softmax(xs: number[]): number[] {
+  const m = Math.max(...xs);
+  const ex = xs.map((x) => Math.exp(x - m));
+  const s = ex.reduce((a, b) => a + b, 0);
+  return ex.map((e) => e / s);
+}
+
+function approx(actual: number, expected: number, eps = 1e-9): void {
+  assert.ok(
+    Math.abs(actual - expected) < eps,
+    `expected ${actual} to be within ${eps} of ${expected}`
+  );
+}
+
+const ALL_ACTIONS = ['navigate', 'press_key', 'click', 'hover', 'type', 'scroll', 'extract', 'back', 'done'];
+
+function uniformActionScores(value: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const a of ALL_ACTIONS) out[a] = value;
+  return out;
+}
+
+// ── Pure API ─────────────────────────────────────────────────────────
+
+test('candidateText joins present fields, filters falsy, slices to 200', () => {
+  const c: any = { id: 'x', text: 'Search', ariaLabel: '', name: 'q', placeholder: undefined, title: 'T' };
+  assert.strictEqual(candidateText(c), 'Search q T');
+  assert.strictEqual(candidateText({ id: 'y' } as any), '');
+  const long = candidateText({ id: 'z', text: 'a'.repeat(300) } as any);
+  assert.strictEqual(long.length, 200);
+});
+
+test('embeddedText applies the empty-text rule with exact-empty gating', () => {
+  // Empty candidateText -> tag/role/type fallback.
+  assert.strictEqual(
+    embeddedText({ id: 'a', tag: 'input', role: 'searchbox', type: 'search' } as any),
+    'input searchbox search'
+  );
+  // Whitespace-only candidateText does NOT trigger the fallback.
+  assert.strictEqual(embeddedText({ id: 'b', text: '   ', tag: 'input' } as any), '   ');
+  // Everything empty -> 'element'.
+  assert.strictEqual(embeddedText({ id: 'c' } as any), 'element');
+  // Non-empty candidateText passes through untouched.
+  assert.strictEqual(embeddedText({ id: 'd', text: 'Go', tag: 'button' } as any), 'Go');
+});
+
+test('buildCandidateFeatures returns 16 features in [0,1], deterministically', () => {
+  const c: any = {
+    id: 'b1', text: 'Search', tag: 'button', role: 'button', type: 'submit',
+    rect: { x: 10, y: 100, width: 80, height: 30 }
+  };
+  const f1 = buildCandidateFeatures(c, 'Click the Search button', 2, 10);
+  const f2 = buildCandidateFeatures(c, 'Click the Search button', 2, 10);
+  assert.strictEqual(f1.length, 16);
+  assert.deepStrictEqual(f1, f2);
+  for (const v of f1) assert.ok(v >= 0 && v <= 1, `feature ${v} outside [0,1]`);
+});
+
+test('buildCandidateFeatures f15 position uses the embedded count (D-L4-1)', () => {
+  const c: any = { id: 'b1', text: 'X', tag: 'button' };
+  assert.strictEqual(buildCandidateFeatures(c, 'click', 5, 20)[15], 5 / 19);
+  assert.strictEqual(buildCandidateFeatures(c, 'click', 5, 6)[15], 1);
+  assert.strictEqual(buildCandidateFeatures(c, 'click', 0, 1)[15], 0);
+});
+
+test('decision-engine exports the lexical helpers (D-L3-2 unification)', () => {
+  assert.deepStrictEqual(tokenize('Hello, World!'), ['hello', 'world']);
+  // getTermFreq returns a null-prototype object: compare keys, not prototypes.
+  const freq = getTermFreq(['a', 'b', 'a']);
+  assert.strictEqual(freq.a, 2);
+  assert.strictEqual(freq.b, 1);
+  const tf = getTermFreq(tokenize('search box'));
+  approx(computeSimilarity(tf, tf), 1);
+  assert.strictEqual(computeSimilarity(tf, getTermFreq([])), 0);
+});
+
+test('HEAD_ACTION_ORDER matches the contract order', () => {
+  assert.deepStrictEqual(HEAD_ACTION_ORDER, ALL_ACTIONS);
+  assert.strictEqual(HEAD_DEFAULT_ALPHA, 0.7);
+});
+
+// ── Fusion ───────────────────────────────────────────────────────────
+
+test('fuseHeadScores joins by candidate id, never positionally (OQ-7)', () => {
+  // Heuristic order is [A, B, C] with EQUAL scores; head logits arrive in
+  // REVERSE id order favoring C. A positional zip would crown A; the
+  // id-join must crown C.
+  const res = fuseHeadScores({
+    headCandidateLogits: [
+      { id: 'C', logit: 5 },
+      { id: 'B', logit: 0 },
+      { id: 'A', logit: 0 }
+    ],
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: [
+      { id: 'A', score: 1 },
+      { id: 'B', score: 1 },
+      { id: 'C', score: 1 }
+    ],
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  });
+  assert.strictEqual(res.fallbackCause, null);
+  const pHead = softmax([5, 0, 0]); // order C, B, A as given
+  const pHeu = 1 / 3;
+  approx(res.candidateLogScores.get('C')!, Math.log(0.7 * pHead[0] + 0.3 * pHeu));
+  approx(res.candidateLogScores.get('A')!, Math.log(0.7 * pHead[2] + 0.3 * pHeu));
+  assert.ok(res.candidateLogScores.get('C')! > res.candidateLogScores.get('A')!);
+  assert.ok(res.candidateLogScores.get('C')! > res.candidateLogScores.get('B')!);
+  // Uniform action blend -> uniform log-scores.
+  for (const a of ALL_ACTIONS) approx(res.actionLogScores[a], Math.log(1 / 9));
+});
+
+test('fuseHeadScores gives non-embedded candidates head mass 0', () => {
+  const res = fuseHeadScores({
+    headCandidateLogits: [{ id: 'A', logit: 3 }],
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: [
+      { id: 'A', score: 2 },
+      { id: 'B', score: 1 },
+      { id: 'C', score: 0 }
+    ],
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  });
+  assert.strictEqual(res.fallbackCause, null);
+  const pHeu = softmax([2.1, 1.1, 0.1]);
+  // B and C have no head logit: p_final = (1 - alpha) * p_heu exactly.
+  approx(res.candidateLogScores.get('B')!, Math.log(0.3 * pHeu[1]));
+  approx(res.candidateLogScores.get('C')!, Math.log(0.3 * pHeu[2]));
+  approx(res.candidateLogScores.get('A')!, Math.log(0.7 * 1 + 0.3 * pHeu[0]));
+});
+
+test('fuseHeadScores blends over the full list past the 20-cap', () => {
+  // 25 heuristic candidates, head logits for the first 20 only: the last
+  // five get head mass 0 but still participate in p_heu and the threshold.
+  const heu = Array.from({ length: 25 }, (_, i) => ({ id: 'c' + i, score: i === 0 ? 3 : 0.5 }));
+  const head = Array.from({ length: 20 }, (_, i) => ({ id: 'c' + i, logit: i === 0 ? 4 : 0 }));
+  const res = fuseHeadScores({
+    headCandidateLogits: head,
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: heu,
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  });
+  assert.strictEqual(res.fallbackCause, null);
+  assert.strictEqual(res.candidateLogScores.size, 25);
+  const pHeu = softmax(heu.map((c) => c.score + 0.1));
+  approx(res.candidateLogScores.get('c24')!, Math.log(0.3 * pHeu[24]));
+  assert.ok(res.candidateLogScores.get('c0')! > res.candidateLogScores.get('c1')!);
+});
+
+test('fuseHeadScores treats a non-finite alpha as the default', () => {
+  const base = {
+    headCandidateLogits: [
+      { id: 'A', logit: 3 },
+      { id: 'B', logit: 0 }
+    ],
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: [
+      { id: 'A', score: 1 },
+      { id: 'B', score: 1 }
+    ],
+    heuristicActionScores: uniformActionScores(0.1)
+  };
+  assert.deepStrictEqual(fuseHeadScores({ ...base, alpha: NaN }), fuseHeadScores({ ...base, alpha: 0.7 }));
+  assert.deepStrictEqual(
+    fuseHeadScores({ ...base, alpha: Infinity }),
+    fuseHeadScores({ ...base, alpha: 0.7 })
+  );
+});
+
+test('fuseHeadScores falls back when blended top-1 is below 0.25', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const res = fuseHeadScores({
+    headCandidateLogits: ids.map((id) => ({ id, logit: 0 })),
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: ids.map((id) => ({ id, score: 1 })),
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  });
+  assert.ok(res.fallbackCause, 'expected a fallback cause for uniform 5-way blend');
+  assert.match(res.fallbackCause, /threshold/);
+  assert.match(res.fallbackCause, /top1=0\.200/);
+});
+
+test('fuseHeadScores falls back when the margin is below 0.03', () => {
+  // Pure-head blend (alpha=1) with two near-tied leaders: top-1 passes
+  // but the margin does not.
+  const res = fuseHeadScores({
+    headCandidateLogits: [
+      { id: 'A', logit: 1.0 },
+      { id: 'B', logit: 0.99 },
+      { id: 'C', logit: -5 }
+    ],
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: [
+      { id: 'A', score: 1 },
+      { id: 'B', score: 1 },
+      { id: 'C', score: 1 }
+    ],
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 1
+  });
+  assert.ok(res.fallbackCause, 'expected a margin fallback cause');
+  assert.match(res.fallbackCause, /threshold/);
+});
+
+test('fuseHeadScores structural guards name their cause', () => {
+  const base = {
+    headActionLogits: uniformActionScores(0),
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  };
+  assert.strictEqual(
+    fuseHeadScores({ ...base, headCandidateLogits: [], heuristicCandidates: [] }).fallbackCause,
+    'no-candidates'
+  );
+  assert.strictEqual(
+    fuseHeadScores({ ...base, headCandidateLogits: [], heuristicCandidates: [{ id: 'A', score: 1 }] }).fallbackCause,
+    'no-head-candidates'
+  );
+  assert.strictEqual(
+    fuseHeadScores({
+      ...base,
+      headCandidateLogits: [{ id: 'Z', logit: 5 }],
+      heuristicCandidates: [{ id: 'A', score: 1 }]
+    }).fallbackCause,
+    'head-candidates-unmatched'
+  );
+  assert.strictEqual(
+    fuseHeadScores({
+      headCandidateLogits: [{ id: 'A', logit: 5 }],
+      headActionLogits: {},
+      heuristicCandidates: [{ id: 'A', score: 1 }],
+      heuristicActionScores: uniformActionScores(0.1),
+      alpha: 0.7
+    }).fallbackCause,
+    'missing-head-action-logits'
+  );
+});
+
+test('fuseHeadScores blends actions in probability space', () => {
+  const heu = uniformActionScores(0.1);
+  heu.click = 5;
+  const head = uniformActionScores(0);
+  head.type = 5;
+  const res = fuseHeadScores({
+    headCandidateLogits: [{ id: 'only', logit: 2 }],
+    headActionLogits: head,
+    heuristicCandidates: [{ id: 'only', score: 1 }],
+    heuristicActionScores: heu,
+    alpha: 0.7
+  });
+  assert.strictEqual(res.fallbackCause, null);
+  const pHeu = softmax(ALL_ACTIONS.map((k) => heu[k]));
+  const pHead = softmax(ALL_ACTIONS.map((k) => head[k]));
+  const ti = ALL_ACTIONS.indexOf('type');
+  const ci = ALL_ACTIONS.indexOf('click');
+  approx(res.actionLogScores.type, Math.log(0.7 * pHead[ti] + 0.3 * pHeu[ti]));
+  assert.ok(res.actionLogScores.type > res.actionLogScores.click);
+  // Key order preserved.
+  assert.deepStrictEqual(Object.keys(res.actionLogScores), ALL_ACTIONS);
+});
+
+test('fuseHeadScores clamps alpha to [0,1] and is deterministic', () => {
+  const input = {
+    headCandidateLogits: [
+      { id: 'A', logit: 3 },
+      { id: 'B', logit: 0 }
+    ],
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: [
+      { id: 'A', score: 1 },
+      { id: 'B', score: 1 }
+    ],
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  };
+  assert.deepStrictEqual(fuseHeadScores(input), fuseHeadScores(input));
+  const over = fuseHeadScores({ ...input, alpha: 2 });
+  const one = fuseHeadScores({ ...input, alpha: 1 });
+  assert.deepStrictEqual(over, one);
+  const under = fuseHeadScores({ ...input, alpha: -1 });
+  const zero = fuseHeadScores({ ...input, alpha: 0 });
+  assert.deepStrictEqual(under, zero);
+});
+
+// ── browserDecision integration (no ONNX) ────────────────────────────
+
+const clickSearchState = {
+  goal: 'Click the Search button',
+  url: 'https://example.com',
+  title: 'Example Page',
+  elements: [
+    { id: 'btn-search', role: 'button', text: 'Search', tag: 'button' },
+    { id: 'btn-cancel', role: 'button', text: 'Cancel', tag: 'button' },
+    { id: 'link-home', role: 'link', text: 'Home', tag: 'a' }
+  ]
+};
+
+test('browserDecision with head fields steers the target and reports head telemetry', () => {
+  const plain = browserDecision({ state: clickSearchState });
+  assert.strictEqual(plain.action.targetId, 'btn-search');
+  assert.strictEqual(plain.telemetry.head, undefined);
+
+  const headed = browserDecision({
+    state: clickSearchState,
+    modelOutput: {
+      task: 'feature-extraction+head',
+      headCandidateLogits: [
+        { id: 'btn-search', logit: 0 },
+        { id: 'btn-cancel', logit: 5 },
+        { id: 'link-home', logit: 0 }
+      ],
+      headActionLogits: { ...uniformActionScores(0), click: 3 },
+      headAlpha: 0.6
+    }
+  });
+  assert.strictEqual(headed.action.targetId, 'btn-cancel');
+  assert.strictEqual(headed.telemetry.head!.used, true);
+  assert.strictEqual(headed.telemetry.head!.alpha, 0.6);
+  assert.strictEqual(headed.telemetry.head!.fallbackCause, undefined);
+});
+
+test('browserDecision threshold fallback keeps heuristic outputs identical', () => {
+  // Five identical candidates + uniform head logits -> uniform blend 0.2,
+  // below the 0.25 threshold, so the fallback must leave every heuristic
+  // score untouched (answers + action identical to the head-off call).
+  const elements = [0, 1, 2, 3, 4].map((i) => ({ id: 'dup-' + i, role: 'button', text: 'Same', tag: 'button' }));
+  const state = { goal: 'Click the Same button', url: 'https://example.com', title: 'T', elements };
+  const plain = browserDecision({ state });
+  const headed = browserDecision({
+    state,
+    modelOutput: {
+      task: 'feature-extraction+head',
+      headCandidateLogits: elements.map((e) => ({ id: e.id, logit: 0 })),
+      headActionLogits: uniformActionScores(0),
+      headAlpha: 0.7
+    }
+  });
+  assert.strictEqual(headed.telemetry.head!.used, true);
+  assert.strictEqual(headed.telemetry.head!.alpha, 0.7);
+  assert.ok(headed.telemetry.head!.fallbackCause, 'fallback cause must be recorded');
+  assert.deepStrictEqual(headed.answers, plain.answers);
+  assert.deepStrictEqual(headed.action, plain.action);
+});
+
+test('head-off bit-identity: outputs match the pristine-tree fixtures', () => {
+  const fixturePath = path.join(repoRoot, 'tests', 'fixtures', 'head-off-bit-identity.json');
+  const fixtures = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+  assert.ok(Array.isArray(fixtures.browserCases) && fixtures.browserCases.length >= 10);
+  for (const c of fixtures.browserCases) {
+    assert.deepStrictEqual(browserDecision(c.params), c.expected, `browser case ${c.name} drifted`);
+  }
+  assert.ok(Array.isArray(fixtures.planCases) && fixtures.planCases.length >= 2);
+  const client = new NanoClient();
+  for (const c of fixtures.planCases) {
+    assert.deepStrictEqual(client.planDecision(c.args[0], c.args[1], c.args[2]), c.expected, `plan case ${c.name} drifted`);
+  }
+});
+
+// ── Embedding cache ──────────────────────────────────────────────────
+
+test('embeddingCacheNamespace contains embedder id and revision', () => {
+  const ns = embeddingCacheNamespace('Xenova/bge-small-en-v1.5', 'ea104da');
+  assert.ok(ns.includes('Xenova/bge-small-en-v1.5'));
+  assert.ok(ns.includes('ea104da'));
+});
+
+test('candidateCacheKey is deterministic and separates tag/role/text', () => {
+  const k1 = candidateCacheKey('Search', 'button', 'button');
+  assert.strictEqual(k1, candidateCacheKey('Search', 'button', 'button'));
+  assert.notStrictEqual(k1, candidateCacheKey('Search', 'a', 'button'));
+  assert.notStrictEqual(k1, candidateCacheKey('Search', 'button', 'link'));
+  assert.notStrictEqual(k1, candidateCacheKey('Cancel', 'button', 'button'));
+  assert.strictEqual(hashCacheKey('abc'), hashCacheKey('abc'));
+  assert.notStrictEqual(hashCacheKey('abc'), hashCacheKey('abd'));
+});
+
+test('EmbeddingCache round-trips vectors and evicts LRU past the cap', () => {
+  const cache = new EmbeddingCache('test@rev', { candidateCap: 2, goalCap: 1 });
+  const v1 = new Float32Array([1, 2, 3]);
+  cache.setCandidate('k1', v1);
+  assert.deepStrictEqual(cache.getCandidate('k1'), v1);
+  assert.strictEqual(cache.candidateCount, 1);
+  // Stored copy: mutating the source must not corrupt the cache.
+  v1[0] = 99;
+  assert.strictEqual(cache.getCandidate('k1')![0], 1);
+
+  cache.setCandidate('k2', [4, 5, 6]);
+  cache.getCandidate('k1'); // refresh: k1 newest, k2 oldest
+  cache.setCandidate('k3', [7, 8, 9]);
+  assert.strictEqual(cache.getCandidate('k2'), undefined);
+  assert.notStrictEqual(cache.getCandidate('k1'), undefined);
+  assert.notStrictEqual(cache.getCandidate('k3'), undefined);
+
+  cache.setGoal('g1', [1]);
+  cache.setGoal('g2', [2]);
+  assert.strictEqual(cache.getGoal('g1'), undefined);
+  assert.strictEqual(cache.goalCount, 1);
+  cache.clear();
+  assert.strictEqual(cache.candidateCount, 0);
+  assert.strictEqual(cache.goalCount, 0);
+});
+
+// ── Registry ─────────────────────────────────────────────────────────
+
+test('model registry resolves the bge embedder and minilm fallback', () => {
+  const bge = lookupDecisionModel('bge-small-en-v1.5');
+  assert.strictEqual(bge!.id, 'Xenova/bge-small-en-v1.5');
+  assert.strictEqual(bge!.family, 'bge');
+  assert.strictEqual(lookupDecisionModel('Xenova/bge-small-en-v1.5')!.id, 'Xenova/bge-small-en-v1.5');
+  assert.strictEqual(describeModel({ id: 'bge-small-en-v1.5' }).family, 'bge');
+  const mini = lookupDecisionModel('minilm-l6-v2');
+  assert.ok(mini);
+  assert.strictEqual(mini!.id, 'Xenova/all-MiniLM-L6-v2');
+});
+
+// ── Head session ─────────────────────────────────────────────────────
+
+test('loadHeadSession memoises failure: same rejected promise on repeat calls', async () => {
+  _resetHeadSessionsForTest();
+  const bad = '/nonexistent-dir-xyz/head.onnx';
+  const p1 = loadHeadSession(bad);
+  const p2 = loadHeadSession(bad);
+  const p3 = loadHeadSession(bad, { device: 'cpu' });
+  assert.strictEqual(p1, p2);
+  assert.strictEqual(p1, p3);
+  await assert.rejects(p1);
+  await assert.rejects(p2);
+  _resetHeadSessionsForTest();
+});
+
+(hasHeadOnnx ? test : test.skip)(
+  'real head session runs runHead with contract shapes',
+  async () => {
+    _resetHeadSessionsForTest();
+    const s1 = loadHeadSession(headOnnxPath);
+    const s2 = loadHeadSession(headOnnxPath);
+    assert.strictEqual(s1, s2);
+    const session = await s1;
+    assert.strictEqual(session.modelPath, headOnnxPath);
+    const goalEmb = new Float32Array(384).fill(0.05);
+    const candEmbs = [0, 1, 2].map(() => new Float32Array(384).fill(0.05));
+    const feats = [0, 1, 2].map(() => new Array(16).fill(0.1));
+    const out = await runHead(session, { goalEmb, candEmbs, feats });
+    assert.strictEqual(out.candLogits.length, 3);
+    assert.strictEqual(out.actionLogits.length, 9);
+    for (const v of [...out.candLogits, ...out.actionLogits]) assert.ok(Number.isFinite(v));
+    // Validation rejects bad shapes.
+    await assert.rejects(runHead(session, { goalEmb: new Float32Array(10), candEmbs, feats }));
+    await assert.rejects(runHead(session, { goalEmb, candEmbs: [], feats: [] }));
+    await assert.rejects(
+      runHead(session, { goalEmb, candEmbs: Array.from({ length: 21 }, () => new Float32Array(384)), feats: [] })
+    );
+    _resetHeadSessionsForTest();
+  }
+);
+
+// ── NanoClient head path ─────────────────────────────────────────────
+
+test('NanoClient head error falls back to heuristics with used=false telemetry', async () => {
+  _resetHeadSessionsForTest();
+  const client = new NanoClient({ head: { enabled: true, modelPath: '/nonexistent-dir-xyz/head2.onnx' } });
+  const res = await client.planDecisionAsync(
+    'Click the Search button',
+    { url: 'https://example.com', title: 'Example Page' },
+    clickSearchState.elements as any
+  );
+  assert.strictEqual(res.action.action, 'click');
+  assert.strictEqual(res.action.targetId, 'btn-search');
+  assert.strictEqual(res.telemetry.head!.used, false);
+  assert.strictEqual(res.telemetry.head!.alpha, 0.7);
+  assert.ok(Number.isFinite(res.telemetry.head!.latencyMs));
+  assert.ok(res.telemetry.head!.fallbackCause, 'fallback cause must name the head error');
+  _resetHeadSessionsForTest();
+});
+
+test('NanoClient reports the default alpha when configured alpha is NaN', async () => {
+  _resetHeadSessionsForTest();
+  const client = new NanoClient({
+    head: { enabled: true, modelPath: '/nonexistent-dir-xyz/head3.onnx', alpha: NaN }
+  });
+  const res = await client.planDecisionAsync(
+    'Click the Search button',
+    { url: 'https://example.com', title: 'Example Page' },
+    clickSearchState.elements as any
+  );
+  assert.strictEqual(res.telemetry.head!.used, false);
+  assert.strictEqual(res.telemetry.head!.alpha, 0.7);
+  _resetHeadSessionsForTest();
+});
+
+(hasHeadOnnx && hasEmbedder ? test : test.skip)(
+  'NanoClient head path runs end to end with real weights',
+  { timeout: 300000 },
+  async () => {
+    _resetHeadSessionsForTest();
+    resetModelLoader();
+    const client = new NanoClient({
+      model: 'Xenova/bge-small-en-v1.5',
+      revision: 'ea104dacec62c0de699686887e3f920caeb4f3e3',
+      task: 'feature-extraction',
+      dtype: 'q8',
+      device: 'cpu',
+      localBundle: 'models',
+      head: { enabled: true, modelPath: headOnnxPath, alpha: 0.7 }
+    });
+    const res = await client.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.ok(res.action.action, 'must return a valid action');
+    assert.strictEqual(res.telemetry.family, 'bge-head');
+    assert.strictEqual(res.telemetry.head!.used, true);
+    assert.strictEqual(res.telemetry.head!.alpha, 0.7);
+    assert.ok(Number.isFinite(res.telemetry.head!.latencyMs));
+    assert.ok(client.embeddingCache.candidateCount > 0);
+    assert.ok(client.embeddingCache.goalCount > 0);
+    // Second identical call: cache-hit path still runs the head.
+    const res2 = await client.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.strictEqual(res2.telemetry.head!.used, true);
+    assert.deepStrictEqual(res2.action, res.action);
+    _resetHeadSessionsForTest();
+  }
+);

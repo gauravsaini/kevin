@@ -131,6 +131,15 @@ export interface DecisionModelOutput {
     device?: string;
     dtype?: string;
     weightsFused?: boolean;
+    /**
+     * Decision-head telemetry (Phase 1, present only when the head path
+     * ran or was attempted). used: true exactly when the head forward
+     * executed; alpha: the CONFIGURED blend weight (not the effective
+     * weight after fallback); latencyMs: measured embed+head+fusion time
+     * (stamped by the caller that ran the head path); fallbackCause: set
+     * when the blend fell back to pure heuristic, naming the cause.
+     */
+    head?: { used: boolean; alpha: number; latencyMs?: number; fallbackCause?: string };
   };
 }
 

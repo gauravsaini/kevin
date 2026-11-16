@@ -10,57 +10,39 @@
  * candidateText moved here byte-identically from nano-client.ts (parent
  * decision D8) so training (scripts/prepare_head_data.mjs) and serving
  * share one canonical implementation.
+ *
+ * L5 extends this file with the head session (lazy ONNX runtime load),
+ * the runHead forward, and the fuseHeadScores probability-space blend
+ * (DESIGN-HEAD.md sections 2.6/2.7). The lexical helpers are imported
+ * from decision-engine.ts (D-L3-2 unification); the L3 private copies
+ * were removed once the exports landed.
  */
 
 import type { DOMElementCandidate } from '../types.js';
+import { tokenize, getTermFreq, computeSimilarity } from '../perception/decision-engine.js';
 
 export function candidateText(c: DOMElementCandidate): string {
   return [c.text, c.ariaLabel, c.name, c.placeholder, c.title].filter(Boolean).join(' ').slice(0, 200);
 }
 
-// Lexical helpers below mirror decision-engine.ts (tokenize, getTermFreq,
-// computeSimilarity) line for line. They are private copies: decision-engine.ts
-// does not export them yet (the export edit is L5-owned, DESIGN section 2.7),
-// and L3 must not touch that file. L5 may unify the two copies once the
-// exports land; until then the P1 parity test pins this copy's behavior.
-
-function tokenize(text: any): string[] {
-  if (!text) return [];
-  return String(text)
-    .toLowerCase()
-    .replace(/[^a-z0-9\s_-]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
+/**
+ * Text actually sent to the embedder for a candidate (DESIGN section 2.3,
+ * empty-text rule, exact-empty gating): if candidateText(el) is exactly
+ * empty, the embedded text is `${tag} ${role} ${type}` trimmed, or
+ * 'element' when that is empty too. Whitespace-only candidateText does
+ * NOT trigger the fallback. Identical rule to scripts/prepare_head_data.mjs
+ * (kept in lockstep; that script is outside L5 scope so it keeps its copy).
+ */
+export function embeddedText(c: DOMElementCandidate): string {
+  const text = candidateText(c);
+  if (text !== '') return text;
+  return `${c.tag || ''} ${c.role || ''} ${c.type || ''}`.trim() || 'element';
 }
 
-function getTermFreq(tokens: string[]): Record<string, number> {
-  const tf: Record<string, number> = Object.create(null);
-  for (const t of tokens) {
-    tf[t] = (tf[t] || 0) + 1;
-  }
-  return tf;
-}
-
-function computeSimilarity(tf1: Record<string, number>, tf2: Record<string, number>): number {
-  let dot = 0;
-  let mag1 = 0;
-  let mag2 = 0;
-
-  for (const k in tf1) {
-    const v1 = tf1[k];
-    mag1 += v1 * v1;
-    if (tf2[k]) {
-      dot += v1 * tf2[k];
-    }
-  }
-  for (const k in tf2) {
-    const v2 = tf2[k];
-    mag2 += v2 * v2;
-  }
-
-  if (mag1 === 0 || mag2 === 0) return 0;
-  return dot / (Math.sqrt(mag1) * Math.sqrt(mag2));
-}
+// Lexical helpers (tokenize, getTermFreq, computeSimilarity) are imported
+// from decision-engine.ts (D-L3-2 unification). The L3 private copies were
+// byte-identical to the decision-engine originals; the P1 parity oracle
+// pins buildCandidateFeatures behavior across the unification.
 
 function clip(x: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, x));
@@ -160,4 +142,330 @@ export function buildCandidateFeatures(
     textLen,
     position
   ];
+}
+
+// ── Head session + forward (L5) ──────────────────────────────────────
+
+/**
+ * Fixed action order of the head graph's action_logits [B,9] ([CONTRACT]).
+ * Must match the training label order exactly.
+ */
+export const HEAD_ACTION_ORDER: string[] = [
+  'navigate',
+  'press_key',
+  'click',
+  'hover',
+  'type',
+  'scroll',
+  'extract',
+  'back',
+  'done'
+];
+
+/** Max candidates per decision; feeds are always padded to this width. */
+export const HEAD_MAX_CANDIDATES = 20;
+/** bge-small-en-v1.5 embedding dimension. */
+export const HEAD_EMBEDDING_DIM = 384;
+/** buildCandidateFeatures output dimension. */
+export const HEAD_FEATURE_DIM = 16;
+/** Default blend weight for both blends ([CONTRACT]). */
+export const HEAD_DEFAULT_ALPHA = 0.7;
+/** Fallback threshold (c): blended top-1 probability must reach this. */
+export const HEAD_MIN_TOP1_PROB = 0.25;
+/** Fallback threshold (c): blended top-1 minus top-2 margin must reach this. */
+export const HEAD_MIN_MARGIN = 0.03;
+
+export interface HeadRunInput {
+  goalEmb: Float32Array;
+  candEmbs: Float32Array[];
+  feats: number[][];
+}
+
+export interface HeadRunOutput {
+  /** Candidate logits for the n embedded candidates (padded positions dropped). */
+  candLogits: Float32Array;
+  /** Action logits in HEAD_ACTION_ORDER. */
+  actionLogits: Float32Array;
+}
+
+/**
+ * Opaque head session. The ONNX runtime never appears in this module's
+ * static surface: the implementation class below holds the runtime
+ * references as `any`, loaded lazily inside loadHeadSession.
+ */
+export interface HeadSession {
+  readonly modelPath: string;
+  run(input: HeadRunInput): Promise<HeadRunOutput>;
+}
+
+export interface LoadHeadSessionOptions {
+  /** Execution device; 'cpu' default ('auto' normalizes to 'cpu'). */
+  device?: string;
+}
+
+/**
+ * Resolve the ONNX runtime bundled by the installed
+ * @huggingface/transformers package and import it. The runtime is found
+ * through the transformers package directory (pnpm symlinks a package's
+ * dependencies into its own node_modules), so the head always runs on the
+ * exact ORT build the embedder pipeline uses (OQ-6) with no new
+ * dependency. Node-only: in environments without node:module resolution
+ * this rejects, and the caller falls back to pure heuristics.
+ */
+async function loadOrtRuntime(): Promise<any> {
+  const { createRequire } = await import('node:module');
+  const path = await import('node:path');
+  const fs = await import('node:fs');
+  const req = createRequire(import.meta.url);
+  const tfMain: string = req.resolve('@huggingface/transformers');
+  let dir = path.dirname(tfMain);
+  let tfDir: string | null = null;
+  for (let i = 0; i < 6; i++) {
+    const pj = path.join(dir, 'package.json');
+    if (fs.existsSync(pj)) {
+      try {
+        if (JSON.parse(fs.readFileSync(pj, 'utf8')).name === '@huggingface/transformers') {
+          tfDir = dir;
+          break;
+        }
+      } catch {
+        // Unreadable package.json: keep walking up.
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (!tfDir) {
+    throw new Error('head runtime unavailable: @huggingface/transformers package dir not found');
+  }
+  const ortPath: string = req.resolve('onnxruntime-node', { paths: [tfDir] });
+  return import(ortPath);
+}
+
+class OrtHeadSession implements HeadSession {
+  readonly modelPath: string;
+  private readonly session: any;
+  private readonly TensorCtor: any;
+
+  constructor(modelPath: string, session: any, TensorCtor: any) {
+    this.modelPath = modelPath;
+    this.session = session;
+    this.TensorCtor = TensorCtor;
+  }
+
+  async run(input: HeadRunInput): Promise<HeadRunOutput> {
+    const n = input.candEmbs.length;
+    // Pad to full width exactly as training batches do (D-L5-1): zero
+    // vectors/features past n, mask 0 there, mask 1 for embedded rows.
+    const candEmbs = new Float32Array(HEAD_MAX_CANDIDATES * HEAD_EMBEDDING_DIM);
+    const feats = new Float32Array(HEAD_MAX_CANDIDATES * HEAD_FEATURE_DIM);
+    const mask = new Float32Array(HEAD_MAX_CANDIDATES);
+    for (let i = 0; i < n; i++) {
+      candEmbs.set(input.candEmbs[i], i * HEAD_EMBEDDING_DIM);
+      feats.set(input.feats[i], i * HEAD_FEATURE_DIM);
+      mask[i] = 1;
+    }
+    const T = this.TensorCtor;
+    const feeds = {
+      goal_emb: new T('float32', Float32Array.from(input.goalEmb), [1, HEAD_EMBEDDING_DIM]),
+      cand_embs: new T('float32', candEmbs, [1, HEAD_MAX_CANDIDATES, HEAD_EMBEDDING_DIM]),
+      feats: new T('float32', feats, [1, HEAD_MAX_CANDIDATES, HEAD_FEATURE_DIM]),
+      mask: new T('float32', mask, [1, HEAD_MAX_CANDIDATES])
+    };
+    const out = await this.session.run(feeds);
+    const candData = out.cand_logits?.data;
+    const actionData = out.action_logits?.data;
+    if (!candData || candData.length < n || !actionData || actionData.length < HEAD_ACTION_ORDER.length) {
+      throw new Error('head graph returned unexpected output shapes');
+    }
+    return {
+      candLogits: Float32Array.from(candData.slice(0, n)),
+      actionLogits: Float32Array.from(actionData.slice(0, HEAD_ACTION_ORDER.length))
+    };
+  }
+}
+
+const headSessions = new Map<string, Promise<HeadSession>>();
+
+/**
+ * Lazy singleton head session, memoised per modelPath+device. The FIRST
+ * call loads the runtime and creates the session; repeat calls return the
+ * same promise — including when the first call FAILED (failure memoised:
+ * a missing/corrupt model file fails once and keeps failing without
+ * retrying the load on every decision). The caller (nano-client) treats
+ * any rejection as a head error and falls back to pure heuristics.
+ */
+export function loadHeadSession(modelPath: string, options: LoadHeadSessionOptions = {}): Promise<HeadSession> {
+  const device = options.device && options.device !== 'auto' ? options.device : 'cpu';
+  const key = `${modelPath}|${device}`;
+  const existing = headSessions.get(key);
+  if (existing) return existing;
+  const pending = (async (): Promise<HeadSession> => {
+    const ort = await loadOrtRuntime();
+    const session = await ort.InferenceSession.create(modelPath, { executionProviders: [device] });
+    return new OrtHeadSession(modelPath, session, ort.Tensor);
+  })();
+  headSessions.set(key, pending);
+  return pending;
+}
+
+/** @internal Test-only: clear the memoised sessions (success and failure). */
+export function _resetHeadSessionsForTest(): void {
+  headSessions.clear();
+}
+
+/**
+ * Run the head forward. Validates shapes (any violation rejects, and the
+ * caller treats it as a head error for heuristic fallback) and delegates
+ * to the session. Temperatures are FOLDED into the graph's final layers —
+ * no temperature scaling is applied here (L4 handoff item 2). Declared
+ * without `async` (returning the session promise directly) so the export
+ * shape stays `export function runHead`.
+ */
+export function runHead(session: HeadSession, input: HeadRunInput): Promise<HeadRunOutput> {
+  try {
+    validateHeadRunInput(input);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  return session.run(input);
+}
+
+function validateHeadRunInput(input: HeadRunInput): void {
+  if (input.goalEmb.length !== HEAD_EMBEDDING_DIM) {
+    throw new Error(`head input goalEmb must have length ${HEAD_EMBEDDING_DIM}, got ${input.goalEmb.length}`);
+  }
+  const n = input.candEmbs.length;
+  if (n === 0 || n > HEAD_MAX_CANDIDATES) {
+    throw new Error(`head input needs 1..${HEAD_MAX_CANDIDATES} candidates, got ${n}`);
+  }
+  if (input.feats.length !== n) {
+    throw new Error(`head input feats rows (${input.feats.length}) must match candidates (${n})`);
+  }
+  for (let i = 0; i < n; i++) {
+    if (input.candEmbs[i].length !== HEAD_EMBEDDING_DIM) {
+      throw new Error(`head input candEmbs[${i}] must have length ${HEAD_EMBEDDING_DIM}`);
+    }
+    if (input.feats[i].length !== HEAD_FEATURE_DIM) {
+      throw new Error(`head input feats[${i}] must have length ${HEAD_FEATURE_DIM}`);
+    }
+  }
+}
+
+// ── Probability-space fusion (L5) ────────────────────────────────────
+
+function softmax(logits: number[]): number[] {
+  const max = Math.max(...logits);
+  const exps = logits.map((x) => Math.exp(x - max));
+  const sum = exps.reduce((a, b) => a + b, 0);
+  return exps.map((e) => e / sum);
+}
+
+export interface FuseHeadScoresInput {
+  /** Head candidate logits, joined to heuristic candidates BY ID (OQ-7). */
+  headCandidateLogits: Array<{ id: string; logit: number }>;
+  /** Head action logits keyed by action name (HEAD_ACTION_ORDER). */
+  headActionLogits: Record<string, number>;
+  /** Full heuristic-ranked candidate list (id + heuristic score). */
+  heuristicCandidates: Array<{ id: string; score: number }>;
+  /** Heuristic action scores keyed by action name (key order preserved). */
+  heuristicActionScores: Record<string, number>;
+  /** Configured blend weight; clamped to [0,1]; non-finite falls back to HEAD_DEFAULT_ALPHA. */
+  alpha: number;
+}
+
+export interface FuseHeadScoresResult {
+  /**
+   * Blended log-scores per candidate id: log(max(p_final, 1e-9)).
+   * Precondition: candidate ids are unique (D-L5-8); duplicates collapse
+   * in the map. Ignored by the caller when fallbackCause is non-null.
+   */
+  candidateLogScores: Map<string, number>;
+  /** Blended log-scores per action key (same key order as the input). */
+  actionLogScores: Record<string, number>;
+  /**
+   * Non-null when the blend must NOT be applied (alpha := 0 for the whole
+   * decision): the caller keeps pure-heuristic scores untouched and
+   * records this string as telemetry head.fallbackCause.
+   */
+  fallbackCause: string | null;
+}
+
+/**
+ * Pure probability-space blend (DESIGN section 2.6). Candidate blend over
+ * the FULL heuristic list, joined by candidate id — never positionally
+ * (OQ-7): head logits arrive as {id, logit} pairs and are looked up by id;
+ * candidates with no head logit (beyond the 20-cap, or never embedded)
+ * get head mass 0. No temperature scaling: temperatures are folded into
+ * the graph (L4 handoff item 2).
+ *
+ *   p_head = softmax(head_logits) over embedded candidates
+ *   p_heu  = softmax(heuristic_score + 0.1) over the full list
+ *   p_final = alpha * p_head + (1 - alpha) * p_heu
+ *
+ * The action blend has the same form over the action keys. The fallback
+ * threshold (c) applies to the candidate blend: blended top-1 prob >= 0.25
+ * AND margin (top1 - top2) >= 0.03, else alpha := 0 for the WHOLE decision.
+ */
+export function fuseHeadScores(input: FuseHeadScoresInput): FuseHeadScoresResult {
+  const alpha = Number.isFinite(input.alpha)
+    ? Math.min(1, Math.max(0, input.alpha))
+    : HEAD_DEFAULT_ALPHA;
+  const heu = input.heuristicCandidates;
+
+  // Id-join: head mass per candidate id (0 when the id has no head logit).
+  const headProbs = softmax(input.headCandidateLogits.map((h) => h.logit));
+  const pHead = new Map<string, number>();
+  input.headCandidateLogits.forEach((h, i) => pHead.set(h.id, headProbs[i]));
+
+  const pHeu = softmax(heu.map((c) => c.score + 0.1));
+  const pFinal: number[] = heu.map((c, i) => alpha * (pHead.get(c.id) ?? 0) + (1 - alpha) * pHeu[i]);
+
+  // Structural guards first: without head signal the threshold could pass
+  // spuriously on a peaked heuristic distribution alone.
+  let fallbackCause: string | null = null;
+  if (heu.length === 0) {
+    fallbackCause = 'no-candidates';
+  } else if (input.headCandidateLogits.length === 0) {
+    fallbackCause = 'no-head-candidates';
+  } else if (!heu.some((c) => pHead.has(c.id))) {
+    fallbackCause = 'head-candidates-unmatched';
+  } else {
+    const sorted = [...pFinal].sort((a, b) => b - a);
+    const top1 = sorted[0];
+    const top2 = sorted.length > 1 ? sorted[1] : 0;
+    if (!(top1 >= HEAD_MIN_TOP1_PROB) || !(top1 - top2 >= HEAD_MIN_MARGIN)) {
+      fallbackCause =
+        `head-blend below confidence threshold (top1=${top1.toFixed(3)}, margin=${(top1 - top2).toFixed(3)})`;
+    }
+  }
+  if (
+    !fallbackCause &&
+    Object.keys(input.heuristicActionScores).length > 0 &&
+    !Object.keys(input.heuristicActionScores).some(
+      (k) => typeof input.headActionLogits[k] === 'number' && Number.isFinite(input.headActionLogits[k])
+    )
+  ) {
+    fallbackCause = 'missing-head-action-logits';
+  }
+
+  const candidateLogScores = new Map<string, number>();
+  heu.forEach((c, i) => candidateLogScores.set(c.id, Math.log(Math.max(pFinal[i], 1e-9))));
+
+  // Action blend: heuristic action scores already carry +0.1 each (a
+  // constant shift is softmax-invariant, so no extra term is needed).
+  const actionKeys = Object.keys(input.heuristicActionScores);
+  const pHeuAct = softmax(actionKeys.map((k) => input.heuristicActionScores[k]));
+  const headActLogits = actionKeys.map((k) => {
+    const v = input.headActionLogits[k];
+    return typeof v === 'number' && Number.isFinite(v) ? v : -1e9;
+  });
+  const pHeadAct = softmax(headActLogits);
+  const actionLogScores: Record<string, number> = {};
+  actionKeys.forEach((k, i) => {
+    actionLogScores[k] = Math.log(Math.max(alpha * pHeadAct[i] + (1 - alpha) * pHeuAct[i], 1e-9));
+  });
+
+  return { candidateLogScores, actionLogScores, fallbackCause };
 }

@@ -53,6 +53,37 @@ export type {
   LoadModelOptions,
   DecisionModelSpec
 } from './ai/model-loader.js';
+export {
+  candidateText,
+  embeddedText,
+  buildCandidateFeatures,
+  loadHeadSession,
+  runHead,
+  fuseHeadScores,
+  HEAD_ACTION_ORDER,
+  HEAD_DEFAULT_ALPHA,
+  HEAD_MAX_CANDIDATES,
+  HEAD_EMBEDDING_DIM,
+  HEAD_FEATURE_DIM,
+  HEAD_MIN_TOP1_PROB,
+  HEAD_MIN_MARGIN
+} from './ai/decision-head.js';
+export type {
+  HeadSession,
+  HeadRunInput,
+  HeadRunOutput,
+  LoadHeadSessionOptions,
+  FuseHeadScoresInput,
+  FuseHeadScoresResult
+} from './ai/decision-head.js';
+export {
+  EmbeddingCache,
+  embeddingCacheNamespace,
+  candidateCacheKey,
+  hashCacheKey
+} from './ai/embedding-cache.js';
+export type { EmbeddingCacheOptions } from './ai/embedding-cache.js';
+export type { HeadOptions } from './ai/nano-client.js';
 
 // Actions
 export { validateAction, SUPPORTED_ACTIONS, ACTION_TYPES } from './actions/action-schema.js';

@@ -15,7 +15,7 @@ const INTENT_MAPPINGS: Record<string, string[]> = {
   navigation: ['home', 'back', 'next', 'menu', 'nav', 'more', 'about']
 };
 
-function tokenize(text: any): string[] {
+export function tokenize(text: any): string[] {
   if (!text) return [];
   return String(text)
     .toLowerCase()
@@ -24,7 +24,7 @@ function tokenize(text: any): string[] {
     .filter(Boolean);
 }
 
-function getTermFreq(tokens: string[]): Record<string, number> {
+export function getTermFreq(tokens: string[]): Record<string, number> {
   const tf: Record<string, number> = Object.create(null);
   for (const t of tokens) {
     tf[t] = (tf[t] || 0) + 1;
@@ -32,7 +32,7 @@ function getTermFreq(tokens: string[]): Record<string, number> {
   return tf;
 }
 
-function computeSimilarity(tf1: Record<string, number>, tf2: Record<string, number>): number {
+export function computeSimilarity(tf1: Record<string, number>, tf2: Record<string, number>): number {
   let dot = 0;
   let mag1 = 0;
   let mag2 = 0;

@@ -11,6 +11,7 @@
 
 import { rankCandidates } from '../perception/decision-engine.js';
 import { lookupDecisionModel } from './model-loader.js';
+import { fuseHeadScores, HEAD_DEFAULT_ALPHA, type FuseHeadScoresResult } from './decision-head.js';
 import type {
   DOMSnapshot,
   DOMElementCandidate,
@@ -239,6 +240,7 @@ export interface BrowserDecisionParams {
    * - text-classification: { labels: [{ label, score }] } → ACTION_SIGNALS boost
    * - text-generation: { text } → JSON action parse + boost
    * - feature-extraction: { candidateScores } → per-candidate logit boost
+   * - decision-head: { headCandidateLogits, headActionLogits } → id-joined probability-space blend (fuseHeadScores)
    */
   modelOutput?: ModelOutputForDecision | null;
   modelTask?: string | null;
@@ -252,6 +254,15 @@ export interface ModelOutputForDecision {
   text?: string;
   /** feature-extraction: per-candidate scores aligned with state.elements order */
   candidateScores?: number[];
+  /**
+   * Decision-head fusion (Phase 1): head logits joined by candidate ID —
+   * never positionally (OQ-7). Only the head path sets these fields.
+   */
+  headCandidateLogits?: Array<{ id: string; logit: number }>;
+  /** Decision-head action logits keyed by action name (9 keys, HEAD_ACTION_ORDER). */
+  headActionLogits?: Record<string, number>;
+  /** Configured head blend weight (default 0.7); reported as telemetry head.alpha. */
+  headAlpha?: number;
   raw?: any;
 }
 
@@ -427,6 +438,36 @@ export function browserDecision({
       actionScores[generatedAction.action] += 12;
     }
   }
+  // Heuristic candidate scores, hoisted ahead of the action probabilities:
+  // the head fusion (below) needs them to evaluate the fallback threshold
+  // before either blend is applied. scoreCandidateElements is pure, so
+  // hoisting it here changes no behavior on the head-off path.
+  const candidateScores = scoreCandidateElements(goal, snapshot);
+
+  // ── Decision-head fusion (Phase 1) ─────────────────────────────────
+  // Id-joined probability-space blend, computed once: the fallback
+  // threshold verdict zeroes alpha for the WHOLE decision (both blends),
+  // so the action blend must wait for it. When no head fields are present
+  // (head off) headFusion stays null and every score below is untouched.
+  let headFusion: FuseHeadScoresResult | null = null;
+  let headAlpha = HEAD_DEFAULT_ALPHA;
+  if (modelOutput?.headCandidateLogits?.length && modelOutput?.headActionLogits) {
+    headAlpha =
+      typeof modelOutput.headAlpha === 'number' && Number.isFinite(modelOutput.headAlpha)
+        ? modelOutput.headAlpha
+        : HEAD_DEFAULT_ALPHA;
+    headFusion = fuseHeadScores({
+      headCandidateLogits: modelOutput.headCandidateLogits,
+      headActionLogits: modelOutput.headActionLogits,
+      heuristicCandidates: candidateScores,
+      heuristicActionScores: actionScores,
+      alpha: headAlpha
+    });
+    if (!headFusion.fallbackCause) {
+      actionScores = headFusion.actionLogScores;
+    }
+  }
+
   const actionKeys = Object.keys(actionScores);
   const actionLogits = actionKeys.map((k) => actionScores[k]);
   const actionProbs = softmax(actionLogits);
@@ -447,7 +488,7 @@ export function browserDecision({
 
   // ── Question 2: Which element? (choice) ─
   let targetAnswer: DecisionChoiceAnswer | null = null;
-  const candidateScores = scoreCandidateElements(goal, snapshot);
+  // candidateScores was computed above (hoisted for the head fusion).
 
   // Fuse feature-extraction candidate scores (aligned with elements order).
   // Cosine deltas are small ([-1, 1]) vs heuristic logits (~0-10), so scale
@@ -470,6 +511,16 @@ export function browserDecision({
     } else if (genIdx === 0) {
       candidateScores[0].score += 8;
     }
+  }
+  // Apply the head candidate blend (id-joined; computed above). On fallback
+  // the heuristic scores stand untouched. Re-sort: blended scores reorder
+  // the list, and the target block below slices the top 10.
+  if (headFusion && !headFusion.fallbackCause) {
+    for (const c of candidateScores) {
+      const blended = headFusion.candidateLogScores.get(c.id);
+      if (blended !== undefined) c.score = blended;
+    }
+    candidateScores.sort((a, b) => b.score - a.score);
   }
 
   if (candidateScores.length > 0 && ['click', 'type', 'hover', 'press_key'].includes(chosenAction)) {
@@ -608,7 +659,19 @@ export function browserDecision({
     forwardCalls: modelOutput ? 2 : 1,
     schemaGuaranteed: true,
     task: fusedTask || described.pipelineTag,
-    weightsFused: Boolean(modelOutput)
+    weightsFused: Boolean(modelOutput),
+    // Head telemetry (Phase 1): present only when head fields were fused.
+    // used=true exactly when the head forward executed; alpha is the
+    // CONFIGURED weight; latencyMs is stamped by the head-path caller.
+    ...(headFusion
+      ? {
+          head: {
+            used: true,
+            alpha: headAlpha,
+            ...(headFusion.fallbackCause ? { fallbackCause: headFusion.fallbackCause } : {})
+          }
+        }
+      : {})
   };
 
   return {
