@@ -7,3 +7,13 @@ dist/
 .agents/
 skills-lock.json
 .unlazy/
+# Kevin head (Phase 1): never commit weights. Embedder bundle + head
+# artifacts are local, reproducible via scripts/download_embedder.mjs and
+# scripts/train_decision_head.py. Manifests/SHAs live in eval reports.
+models/**/*.onnx
+models/**/model.safetensors
+models/**/model_quantized.onnx
+models/Xenova/
+models/kevin-head-v1/
+# Derived training embeddings (reproducible via scripts/prepare_head_data.mjs)
+data/embeddings/
