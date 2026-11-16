@@ -450,7 +450,7 @@ export async function loadModel({
 
     const allowLocal = allowLocalModels ?? config?.allowLocalModels ?? env.allowLocalModels ?? true;
     tEnv.allowLocalModels = allowLocal;
-    tEnv.useBrowserCache = true;
+    tEnv.useBrowserCache = typeof caches !== 'undefined';
     const resolvedLocalPath = resolved.localModelPath || (allowLocal ? resolved.localBundle : undefined);
     if (resolvedLocalPath) tEnv.localModelPath = resolvedLocalPath;
 
