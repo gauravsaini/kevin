@@ -39,11 +39,11 @@
   "scripts": {
     "build": "tsup && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/**/*.test.ts",
+    "test": "tsx --test tests/*.test.ts",
     "benchmark": "tsx scripts/benchmark-agent.ts",
     "check": "tsx tests/check-syntax.ts",
     "harness": "tsx scripts/serve-harness.ts",
-    "verify": "tsx tests/check-syntax.ts && tsx --test tests/**/*.test.ts && tsx tests/verify-manifest.ts"
+    "verify": "tsx tests/check-syntax.ts && tsx --test tests/*.test.ts && tsx tests/verify-manifest.ts"
   },
   "keywords": [
     "chrome-extension",
@@ -57,7 +57,8 @@
   "author": "Gaurav Saini",
   "license": "MIT",
   "dependencies": {
-    "@huggingface/transformers": "^4.3.0"
+    "@huggingface/transformers": "^4.3.0",
+    "ws": "^8.23.0"
   },
   "peerDependencies": {
     "playwright": ">=1.40.0"
