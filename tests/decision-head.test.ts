@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -10,6 +11,10 @@ import {
   loadHeadSession,
   runHead,
   fuseHeadScores,
+  HEAD_V2_FP32_PATH,
+  HEAD_V2_FP32_SHA256,
+  HEAD_V2_Q8_SHA256,
+  expectedHeadSha256,
   HEAD_ACTION_ORDER,
   HEAD_DEFAULT_ALPHA,
   _resetHeadSessionsForTest
@@ -30,6 +35,9 @@ const headOnnxPath = path.join(repoRoot, 'models', 'kevin-head-v1', 'head_fp32.o
 const embedderOnnxPath = path.join(repoRoot, 'models', 'Xenova', 'bge-small-en-v1.5', 'onnx', 'model_quantized.onnx');
 const hasHeadOnnx = fs.existsSync(headOnnxPath);
 const hasEmbedder = fs.existsSync(embedderOnnxPath);
+// Shipped head_v2 (Gate v3 SHIP): the default head path the runtime uses.
+const headV2OnnxPath = path.join(repoRoot, 'models', 'kevin-head-v2', 'head_v2_fp32.onnx');
+const hasHeadV2 = fs.existsSync(headV2OnnxPath);
 
 // Independent softmax for expected-value computation (verifies wiring,
 // not the math library: id-join, masking, thresholds, alpha application).
@@ -792,3 +800,151 @@ test('NanoClient reports the default alpha when configured alpha is NaN', async 
     _resetHeadSessionsForTest();
   }
 );
+
+// ── Shipped head_v2: default path, SHA assert, head ON by default ────────
+// (Ship integration, Gate v3 SHIP, 30 Nov 2026. The Phase 1 head at
+// models/kevin-head-v1/head_fp32.onnx is a different set of weights in a
+// same-size file; the shipped code must never reference it as a default.)
+
+test('shipped head_v2 constants point at the v2 path, never the Phase 1 path', () => {
+  assert.strictEqual(HEAD_V2_FP32_PATH, 'models/kevin-head-v2/head_v2_fp32.onnx');
+  assert.ok(!HEAD_V2_FP32_PATH.includes('kevin-head-v1'), 'default path must not be the Phase 1 head');
+  // Gate report G4 table values.
+  assert.strictEqual(HEAD_V2_FP32_SHA256, '28aa1e9261439d7db272a47c181f4df415d1ffcfbb00f7c74a0687ae989ed914');
+  assert.strictEqual(HEAD_V2_Q8_SHA256, '657dfa4809ac7977eed38d3a1cb97b722216319713f7554cc1bed8b6f15e20d7');
+  // Known shipped paths resolve to their pinned SHA; anything else is the
+  // caller's responsibility and is not asserted.
+  assert.strictEqual(expectedHeadSha256(HEAD_V2_FP32_PATH), HEAD_V2_FP32_SHA256);
+  assert.strictEqual(
+    expectedHeadSha256('/mnt/sdc3/muse/kevin/models/kevin-head-v2/head_v2_fp32.onnx'),
+    HEAD_V2_FP32_SHA256
+  );
+  assert.strictEqual(
+    expectedHeadSha256('models/kevin-head-v2/head_v2_q8.onnx'),
+    HEAD_V2_Q8_SHA256
+  );
+  assert.strictEqual(expectedHeadSha256('models/kevin-head-v1/head_fp32.onnx'), null);
+  assert.strictEqual(expectedHeadSha256('/nonexistent-dir-xyz/head2.onnx'), null);
+});
+
+(hasHeadV2 ? test : test.skip)(
+  'loadHeadSession rejects a tampered head_v2 file (SHA assert fires)',
+  async () => {
+    // A copy of the shipped file with one flipped byte, under a path that
+    // ends in the shipped default path, must fail with the SHA mismatch —
+    // never load wrong weights silently.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kevin-head-v2-tamper-'));
+    try {
+      const tamperedDir = path.join(tmp, 'models', 'kevin-head-v2');
+      fs.mkdirSync(tamperedDir, { recursive: true });
+      const tamperedPath = path.join(tamperedDir, 'head_v2_fp32.onnx');
+      const bytes = fs.readFileSync(headV2OnnxPath);
+      bytes[bytes.length - 1] ^= 0xff;
+      fs.writeFileSync(tamperedPath, bytes);
+      _resetHeadSessionsForTest();
+      await assert.rejects(loadHeadSession(tamperedPath), /SHA mismatch/);
+    } finally {
+      _resetHeadSessionsForTest();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+);
+
+(hasHeadV2 ? test : test.skip)(
+  'shipped head_v2 session runs runHead with contract shapes',
+  async () => {
+    _resetHeadSessionsForTest();
+    const session = await loadHeadSession(headV2OnnxPath);
+    assert.strictEqual(session.modelPath, headV2OnnxPath);
+    const goalEmb = new Float32Array(384).fill(0.05);
+    const candEmbs = [0, 1, 2].map(() => new Float32Array(384).fill(0.05));
+    const feats = [0, 1, 2].map(() => new Array(16).fill(0.1));
+    const out = await runHead(session, { goalEmb, candEmbs, feats });
+    assert.strictEqual(out.candLogits.length, 3);
+    assert.strictEqual(out.actionLogits.length, 9);
+    for (const v of [...out.candLogits, ...out.actionLogits]) assert.ok(Number.isFinite(v));
+    _resetHeadSessionsForTest();
+  }
+);
+
+(hasHeadV2 && hasEmbedder ? test : test.skip)(
+  'NanoClient head is ON by default on the bge-small path (no head options)',
+  { timeout: 300000 },
+  async () => {
+    // The ship behaviour: a bge-small client with NO head options runs the
+    // head from the default path (head_v2 fp32, SHA-verified on load).
+    _resetHeadSessionsForTest();
+    resetModelLoader();
+    const client = new NanoClient({
+      model: 'Xenova/bge-small-en-v1.5',
+      revision: 'ea104dacec62c0de699686887e3f920caeb4f3e3',
+      task: 'feature-extraction',
+      dtype: 'q8',
+      device: 'cpu',
+      localBundle: 'models'
+    });
+    const res = await client.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.ok(res.action.action, 'must return a valid action');
+    assert.strictEqual(res.telemetry.family, 'bge-head');
+    assert.strictEqual(res.telemetry.head!.used, true);
+    assert.strictEqual(res.telemetry.head!.alpha, 0.7);
+    assert.ok(Number.isFinite(res.telemetry.head!.latencyMs));
+    _resetHeadSessionsForTest();
+  }
+);
+
+test('NanoClient head-off (enabled:false) is the heuristic decision, with no head telemetry', async () => {
+  // Head-off must be bit-identical to the pre-ship behaviour: the head is
+  // never attempted (telemetry.head stays undefined — distinct from a
+  // failed head attempt, which stamps head.used=false), and with the
+  // pipeline unavailable the decision is exactly the heuristic one.
+  _resetHeadSessionsForTest();
+  const failingTransport = {
+    infer: async () => {
+      throw new Error('transport down');
+    }
+  };
+  const client = new NanoClient({
+    transport: failingTransport as any,
+    head: { enabled: false }
+  });
+  const res = await client.planDecisionAsync(
+    'Click the Search button',
+    { url: 'https://example.com', title: 'Example Page' },
+    clickSearchState.elements as any
+  );
+  assert.strictEqual(res.telemetry.head, undefined);
+  assert.strictEqual(res.telemetry.fallback, 'heuristic-only');
+  assert.strictEqual(res.telemetry.llmFallbackAvailable, false);
+  const heuristic = browserDecision({ state: clickSearchState });
+  assert.deepStrictEqual(res.action, heuristic.action);
+  _resetHeadSessionsForTest();
+});
+
+test('KEVIN_HEAD=0 disables the head even when explicitly enabled (never attempted)', async () => {
+  const prev = process.env.KEVIN_HEAD;
+  process.env.KEVIN_HEAD = '0';
+  try {
+    _resetHeadSessionsForTest();
+    const client = new NanoClient({
+      head: { enabled: true, modelPath: '/nonexistent-dir-xyz/head-kevin0.onnx' }
+    });
+    const res = await client.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    // No head attempt at all: telemetry.head is undefined, NOT used:false.
+    assert.strictEqual(res.telemetry.head, undefined);
+    assert.strictEqual(res.action.action, 'click');
+    assert.strictEqual(res.action.targetId, 'btn-search');
+  } finally {
+    if (prev === undefined) delete process.env.KEVIN_HEAD;
+    else process.env.KEVIN_HEAD = prev;
+    _resetHeadSessionsForTest();
+  }
+});

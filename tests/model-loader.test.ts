@@ -6,6 +6,7 @@ import {
   isModelLoaded,
   _resetForTest,
   resolveDtypeCandidates,
+  parseModelRef,
   SUPPORTED_DECISION_MODELS,
   DEFAULT_DECISION_MODEL
 } from '../src/ai/model-loader.js';
@@ -109,6 +110,47 @@ test("resolveDtypeCandidates('auto') never tries fp16 in the browser order", () 
     else g.window = prevWindow;
     if (prevDocument === undefined) delete g.document;
     else g.document = prevDocument;
+  }
+});
+
+test('parseModelRef pins the gate-verified bge-small revision + dtype unless explicit', () => {
+  // Env must not leak into this test: save + clear the model env vars.
+  const saved: Record<string, string | undefined> = {};
+  for (const k of ['KEVIN_MODEL', 'KEVIN_REVISION', 'KEVIN_DTYPE', 'KEVIN_TASK', 'KEVIN_DEVICE']) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  try {
+    // Bare id resolves to exactly the Gate v3 configuration.
+    const pinned = parseModelRef('Xenova/bge-small-en-v1.5');
+    assert.strictEqual(pinned.revision, 'ea104dacec62c0de699686887e3f920caeb4f3e3');
+    assert.strictEqual(pinned.dtype, 'q8');
+    // Bare registry key resolves the same way.
+    const pinnedKey = parseModelRef('bge-small-en-v1.5');
+    assert.strictEqual(pinnedKey.id, 'Xenova/bge-small-en-v1.5');
+    assert.strictEqual(pinnedKey.revision, 'ea104dacec62c0de699686887e3f920caeb4f3e3');
+    assert.strictEqual(pinnedKey.dtype, 'q8');
+    // Explicit values win over the pin (string segments).
+    const explicit = parseModelRef('Xenova/bge-small-en-v1.5:main#fp32@cpu');
+    assert.strictEqual(explicit.revision, 'main');
+    assert.strictEqual(explicit.dtype, 'fp32');
+    // Explicit values win over the pin (object fields).
+    const explicitObj = parseModelRef({ id: 'Xenova/bge-small-en-v1.5', revision: 'main', dtype: 'fp32' });
+    assert.strictEqual(explicitObj.revision, 'main');
+    assert.strictEqual(explicitObj.dtype, 'fp32');
+    // Explicit defaults win over the pin too.
+    const explicitDefaults = parseModelRef('Xenova/bge-small-en-v1.5', { revision: 'main', dtype: 'fp32' });
+    assert.strictEqual(explicitDefaults.revision, 'main');
+    assert.strictEqual(explicitDefaults.dtype, 'fp32');
+    // Unpinned models are unaffected.
+    const laya = parseModelRef('receptron/laya-onnx');
+    assert.strictEqual(laya.revision, 'main');
+    assert.strictEqual(laya.dtype, 'auto');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });
 

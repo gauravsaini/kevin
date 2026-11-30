@@ -26,6 +26,18 @@ export interface DecisionModelSpec {
   pipelineTag: string;
   localBundle?: string;
   onnxFile?: string;
+  /**
+   * Gate-pinned revision for this model. Applied by parseModelRef only
+   * when the caller, defaults, and env did not specify a revision —
+   * an explicit revision always wins over the pin.
+   */
+  revision?: string;
+  /**
+   * Gate-pinned dtype for this model. Applied by parseModelRef only when
+   * the caller, defaults, and env did not specify a dtype — an explicit
+   * dtype always wins over the pin.
+   */
+  dtype?: string;
 }
 
 export const SUPPORTED_DECISION_MODELS: Record<string, DecisionModelSpec> = {
@@ -69,6 +81,11 @@ export const SUPPORTED_DECISION_MODELS: Record<string, DecisionModelSpec> = {
   // Phase 1 decision-head embedder (pinned q8 bundle). localBundle is
   // 'models' (NOT 'models/bge-small-en-v1.5'): the bundle lives at
   // models/Xenova/bge-small-en-v1.5/, resolved under the models dir.
+  // Gate v3 SHIP pin (30 Nov 2026): the sealed-gate encoder revision and
+  // dtype. The local bundle ships only model_quantized.onnx (q8), so
+  // resolving dtype 'auto' would try fp32 first and miss the local
+  // bundle; the pin makes a bare 'Xenova/bge-small-en-v1.5' resolve to
+  // exactly the gate-verified configuration.
   'bge-small-en-v1.5': {
     id: 'Xenova/bge-small-en-v1.5',
     name: 'bge-small-en-v1.5',
@@ -76,7 +93,9 @@ export const SUPPORTED_DECISION_MODELS: Record<string, DecisionModelSpec> = {
     baseModel: 'BAAI/bge-small-en-v1.5',
     contract: 'feature-extraction',
     pipelineTag: 'feature-extraction',
-    localBundle: 'models'
+    localBundle: 'models',
+    revision: 'ea104dacec62c0de699686887e3f920caeb4f3e3',
+    dtype: 'q8'
   },
   // Fallback embedder registry entry (D-L5-7): no localBundle — no local
   // bundle exists, so loads fall back to the remote Hub copy.
@@ -167,12 +186,19 @@ export function getModelEnvDefaults(): {
  * Parse "org/name:revision#dtype@device" shorthand (plus plain IDs).
  * Later segments win over earlier ones; explicit object fields win over
  * parsed segments; env/file config fills whatever is still unset.
+ * Registry pins (a spec's revision/dtype, e.g. the gate-verified
+ * bge-small revision + q8) apply LAST and only when nothing explicit
+ * was given anywhere — an explicit value always wins over a pin.
  */
 export function parseModelRef(
   ref: ModelRef,
   defaults: { revision?: string; task?: KevinModelTask; dtype?: KevinModelDtype | string; device?: KevinModelDevice | string; localBundle?: string; localModelPath?: string } = {}
 ): KevinModelConfig {
   const env = getModelEnvDefaults();
+  // "Explicit" tracks whether the revision/dtype came from the caller,
+  // the defaults, or the env — any of those beats a registry pin.
+  let revisionExplicit = defaults.revision !== undefined || env.revision !== undefined;
+  let dtypeExplicit = defaults.dtype !== undefined || env.dtype !== undefined;
   const base: KevinModelConfig = {
     id: '',
     revision: defaults.revision ?? env.revision ?? 'main',
@@ -197,7 +223,10 @@ export function parseModelRef(
     const hashIdx = rest.lastIndexOf('#');
     if (hashIdx !== -1) {
       const dt = rest.slice(hashIdx + 1).trim();
-      if (dt) base.dtype = dt as KevinModelDtype;
+      if (dt) {
+        base.dtype = dt as KevinModelDtype;
+        dtypeExplicit = true;
+      }
       rest = rest.slice(0, hashIdx);
     }
     // :revision (only the part after the final / may carry :revision)
@@ -205,15 +234,24 @@ export function parseModelRef(
     const colonIdx = rest.indexOf(':', lastSlash === -1 ? 0 : lastSlash);
     if (colonIdx !== -1) {
       const rev = rest.slice(colonIdx + 1).trim();
-      if (rev) base.revision = rev;
+      if (rev) {
+        base.revision = rev;
+        revisionExplicit = true;
+      }
       rest = rest.slice(0, colonIdx);
     }
     base.id = rest || env.model || DEFAULT_DECISION_MODEL;
   } else if (ref && typeof ref === 'object') {
     base.id = (ref.id || env.model || DEFAULT_DECISION_MODEL).trim();
-    if (ref.revision) base.revision = ref.revision;
+    if (ref.revision) {
+      base.revision = ref.revision;
+      revisionExplicit = true;
+    }
     if (ref.task) base.task = ref.task;
-    if (ref.dtype) base.dtype = ref.dtype;
+    if (ref.dtype) {
+      base.dtype = ref.dtype;
+      dtypeExplicit = true;
+    }
     if (ref.device) base.device = ref.device;
     if (ref.localBundle) base.localBundle = ref.localBundle;
     if (ref.localModelPath) base.localModelPath = ref.localModelPath;
@@ -225,6 +263,15 @@ export function parseModelRef(
     // Allow bare registry keys ("laya-onnx") and short names.
     const spec = lookupDecisionModel(base.id || DEFAULT_DECISION_MODEL);
     if (spec) base.id = spec.id;
+  }
+  // Registry pins: a bare 'Xenova/bge-small-en-v1.5' resolves to exactly
+  // the gate-verified revision + dtype. Explicit values (above) win.
+  if (!revisionExplicit || !dtypeExplicit) {
+    const spec = lookupDecisionModel(base.id);
+    if (spec) {
+      if (!revisionExplicit && spec.revision) base.revision = spec.revision;
+      if (!dtypeExplicit && spec.dtype) base.dtype = spec.dtype;
+    }
   }
   return base;
 }

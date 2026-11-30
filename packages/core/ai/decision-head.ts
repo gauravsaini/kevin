@@ -175,6 +175,47 @@ export const HEAD_MIN_TOP1_PROB = 0.25;
 /** Fallback threshold (c): blended top-1 minus top-2 margin must reach this. */
 export const HEAD_MIN_MARGIN = 0.03;
 
+// ── Shipped head_v2 (Gate v3 SHIP, 30 Nov 2026) ─────────────────────────
+// head_v2 (seed 7) is the gate-verified decision head: bge-small-en-v1.5 q8
+// encoder + 16-feature dual head + decoupled fusion (blend α=0.7, per-blend
+// gates top-1 ≥ 0.25, margin ≥ 0.03). The repo's Phase 1 head
+// (models/kevin-head-v1/head_fp32.onnx, SHA 3111c547...) is a DIFFERENT set
+// of weights in a same-size file — it must never be loaded as the shipped
+// head. The default path below is the only path the runtime uses unless a
+// caller passes an explicit modelPath, and loadHeadSession verifies its
+// SHA-256 on first load, exactly like the gate eval script did
+// (gate_eval_v3.mts L35-36 + L90-91: explicit path + in-script SHA assert
+// before any row is read).
+/** Default head path (cwd-relative): the gate-verified head_v2, fp32. */
+export const HEAD_V2_FP32_PATH = 'models/kevin-head-v2/head_v2_fp32.onnx';
+/** SHA-256 of the shipped head_v2 fp32 ONNX (gate report G4 table). */
+export const HEAD_V2_FP32_SHA256 =
+  '28aa1e9261439d7db272a47c181f4df415d1ffcfbb00f7c74a0687ae989ed914';
+/** Default-path location of the q8 head_v2 ONNX (ship file, not the default). */
+export const HEAD_V2_Q8_PATH = 'models/kevin-head-v2/head_v2_q8.onnx';
+/** SHA-256 of the shipped head_v2 q8 ONNX (gate report G4 table). */
+export const HEAD_V2_Q8_SHA256 =
+  '657dfa4809ac7977eed38d3a1cb97b722216319713f7554cc1bed8b6f15e20d7';
+// NOTE on fp32-vs-q8: fp32 is the default because it is the EVALUATED
+// artifact — the q8 head had 1 candidate argmax flip on v2 val (parity:
+// fp32 cosine 1.0000 / 0 flips; q8 cosine 0.99999 / 1 flip). The q8 file
+// ships for size-constrained use, but no gate covers it, so it is never
+// selected by default. Its SHA is pinned here only so an explicit q8 load
+// is identity-checked the same way.
+
+/**
+ * Expected SHA-256 for a known shipped head_v2 file, or null for any other
+ * path. A caller-supplied path (e.g. a test fixture or an experiment) is
+ * the caller's responsibility and is not asserted. Matching is by suffix
+ * so the same check covers the cwd-relative default and absolute paths.
+ */
+export function expectedHeadSha256(modelPath: string): string | null {
+  const p = modelPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (p.endsWith(HEAD_V2_FP32_PATH)) return HEAD_V2_FP32_SHA256;
+  if (p.endsWith(HEAD_V2_Q8_PATH)) return HEAD_V2_Q8_SHA256;
+  return null;
+}
+
 export interface HeadRunInput {
   goalEmb: Float32Array;
   candEmbs: Float32Array[];
@@ -293,8 +334,10 @@ const headSessions = new Map<string, Promise<HeadSession>>();
  * call loads the runtime and creates the session; repeat calls return the
  * same promise — including when the first call FAILED (failure memoised:
  * a missing/corrupt model file fails once and keeps failing without
- * retrying the load on every decision). The caller (nano-client) treats
- * any rejection as a head error and falls back to pure heuristics.
+ * retrying the load on every decision). A known shipped head_v2 path is
+ * SHA-256-verified before the session is created (see
+ * expectedHeadSha256); a mismatch rejects here. The caller (nano-client)
+ * treats any rejection as a head error and falls back to pure heuristics.
  */
 export function loadHeadSession(modelPath: string, options: LoadHeadSessionOptions = {}): Promise<HeadSession> {
   const device = options.device && options.device !== 'auto' ? options.device : 'cpu';
@@ -302,6 +345,23 @@ export function loadHeadSession(modelPath: string, options: LoadHeadSessionOptio
   const existing = headSessions.get(key);
   if (existing) return existing;
   const pending = (async (): Promise<HeadSession> => {
+    // Ship-weights identity check: a known head_v2 path must hash to its
+    // pinned SHA before the runtime touches it. A mismatch (wrong weights
+    // under the shipped name, e.g. the Phase 1 head copied into the v2
+    // path) throws here, and the caller falls back to honest heuristics.
+    // The check runs before the ORT session is created, so a bad file
+    // fails fast with the SHA as the cause.
+    const expectedSha = expectedHeadSha256(modelPath);
+    if (expectedSha !== null) {
+      const { createHash } = await import('node:crypto');
+      const fs = await import('node:fs');
+      const actualSha = createHash('sha256').update(fs.readFileSync(modelPath)).digest('hex');
+      if (actualSha !== expectedSha) {
+        throw new Error(
+          `shipped head ONNX SHA mismatch: ${modelPath} hashes to ${actualSha}, expected ${expectedSha} — refusing to load (wrong head weights would silently change decisions)`
+        );
+      }
+    }
     const ort = await loadOrtRuntime();
     const session = await ort.InferenceSession.create(modelPath, { executionProviders: [device] });
     return new OrtHeadSession(modelPath, session, ort.Tensor);

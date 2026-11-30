@@ -33,6 +33,7 @@ import {
   buildCandidateFeatures,
   loadHeadSession,
   runHead,
+  HEAD_V2_FP32_PATH,
   HEAD_ACTION_ORDER,
   HEAD_DEFAULT_ALPHA,
   HEAD_EMBEDDING_DIM,
@@ -101,9 +102,21 @@ export interface InferenceTransport {
 }
 
 export interface HeadOptions {
-  /** Enable the decision head. Default false (head OFF unless enabled here or via KEVIN_HEAD=1). */
+  /**
+   * Enable the decision head. Default ON (see isHeadEnabled): the shipped
+   * head_v2 runs unless explicitly disabled here (`enabled: false`) or via
+   * the KEVIN_HEAD=0 env override. Pass `enabled: false` for the
+   * heuristic-only path — it is bit-identical to the pre-ship behaviour.
+   */
   enabled?: boolean;
-  /** Path to the head ONNX file. Default: models/kevin-head-v1/head_fp32.onnx (cwd-relative). */
+  /**
+   * Path to the head ONNX file. Default: models/kevin-head-v2/head_v2_fp32.onnx
+   * (cwd-relative) — the gate-verified head_v2, fp32. NEVER point this at
+   * the Phase 1 path models/kevin-head-v1/head_fp32.onnx: same byte size,
+   * different weights (SHA 3111c547...), and the shipped code never
+   * references it. A default-path load is SHA-256-verified before use
+   * (see expectedHeadSha256 in decision-head.ts).
+   */
   modelPath?: string;
   /** Blend weight for both blends. Default 0.7. */
   alpha?: number;
@@ -137,8 +150,12 @@ export interface NanoClientOptions {
   decisionRunner?: any;
   transport?: InferenceTransport;
   /**
-   * Decision-head options (Phase 1). The head is OFF by default: it runs
-   * only when `head.enabled` is true or the KEVIN_HEAD=1 env override is set.
+   * Decision-head options (ship default: ON). The head runs on the local
+   * path unless `head.enabled` is false or the KEVIN_HEAD=0 env override
+   * is set. See isHeadEnabled for the full precedence; the one carve-out
+   * is a remote-transport client, which stays head-off unless explicitly
+   * enabled (head inference needs the local embedder, and a transport
+   * client must never touch the local generator).
    */
   head?: HeadOptions;
 }
@@ -157,17 +174,31 @@ function buildDecisionPrompt(
 }
 
 /**
- * Head enablement: the KEVIN_HEAD=1 env override wins over options (it is
- * an override, so it enables the head even when options.head.enabled is
- * false); otherwise options.head.enabled decides. Off by default.
+ * Head enablement (SHIP default: ON). Precedence, highest first:
+ *   1. KEVIN_HEAD=1 forces the head on; KEVIN_HEAD=0 (or 'false') forces
+ *      it off. The env override wins over options either way.
+ *   2. An explicit options.head.enabled (true/false) decides.
+ *   3. Otherwise the head is ON — except on the remote-transport path:
+ *      head inference embeds locally (getSession), and a transport client
+ *      must never touch the local generator (the remote-infer tests pin
+ *      this), so transport clients stay head-off unless explicitly
+ *      enabled above.
+ * Scope note: the head is validated only on the bge-small encoder
+ * (Gate v3). On any other encoder a wrong-shape embedding fails closed:
+ * runHeadInference throws, planDecisionAsync records head.used=false,
+ * and the decision falls through to the honest heuristic-only fallback.
  */
-function isHeadEnabled(head?: HeadOptions): boolean {
+function isHeadEnabled(head?: HeadOptions, transport?: InferenceTransport): boolean {
   try {
-    if (typeof process !== 'undefined' && (process as any)?.env?.KEVIN_HEAD === '1') return true;
+    const env = (process as any)?.env?.KEVIN_HEAD;
+    if (env === '1') return true;
+    if (env === '0' || (typeof env === 'string' && env.toLowerCase() === 'false')) return false;
   } catch {
     // No process env (browser): fall through to options.
   }
-  return head?.enabled === true;
+  if (head?.enabled === true) return true;
+  if (head?.enabled === false) return false;
+  return transport == null;
 }
 
 /**
@@ -362,7 +393,10 @@ export class NanoClient {
     void pageContext;
     const headOpts = this.headOptions;
     const alpha = resolveHeadAlpha(headOpts);
-    const modelPath = headOpts?.modelPath || 'models/kevin-head-v1/head_fp32.onnx';
+    // Shipped default: head_v2 fp32 (Gate v3). The Phase 1 path
+    // (models/kevin-head-v1/head_fp32.onnx) is never a default anywhere
+    // in the shipped code — same byte size, different weights.
+    const modelPath = headOpts?.modelPath || HEAD_V2_FP32_PATH;
     // First 20 in elements (DOM) order — the training truncation rule.
     const embedded = candidates.slice(0, HEAD_MAX_CANDIDATES);
     if (embedded.length === 0) {
@@ -465,7 +499,7 @@ export class NanoClient {
     candidates: DOMElementCandidate[] = [],
     questions: Record<string, any> | null = null
   ): Promise<DecisionModelOutput> {
-    // Head path FIRST when enabled (Phase 1). Any head error falls through
+    // Head path FIRST when enabled (ship default: ON). Any head error falls through
     // to the existing decisionRunner → pipeline → heuristic chain below,
     // with the failure recorded in telemetry (head.used=false).
     let headError: { cause: string; latencyMs: number } | null = null;
@@ -480,7 +514,7 @@ export class NanoClient {
         }
       };
     };
-    if (isHeadEnabled(this.headOptions)) {
+    if (isHeadEnabled(this.headOptions, this.transport)) {
       const headStart = Date.now();
       try {
         const modelOutput = await this.runHeadInference(userCommand, pageContext, candidates);
