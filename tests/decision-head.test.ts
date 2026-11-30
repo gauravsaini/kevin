@@ -321,6 +321,215 @@ test('fuseHeadScores clamps alpha to [0,1] and is deterministic', () => {
   assert.deepStrictEqual(under, zero);
 });
 
+// ── Decoupled fusion (bge-small lane, expert step 3) ────────────────
+
+test('fuseHeadScores decouples the blends: candidate fallback does not veto a confident action head', () => {
+  // Candidate blend is uniform (top-1 0.2 < 0.25) while the action blend
+  // is confident on 'type' (~0.94). The old coupled gate zeroed BOTH;
+  // the decoupled gates fall back the candidate blend only.
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const res = fuseHeadScores({
+    headCandidateLogits: ids.map((id) => ({ id, logit: 0 })),
+    headActionLogits: { ...uniformActionScores(0), type: 5 },
+    heuristicCandidates: ids.map((id) => ({ id, score: 1 })),
+    heuristicActionScores: { ...uniformActionScores(0.1), type: 5 },
+    alpha: 0.7
+  });
+  assert.ok(res.candidateFallbackCause, 'candidate blend must fall back');
+  assert.match(res.candidateFallbackCause, /threshold/);
+  assert.match(res.candidateFallbackCause, /top1=0\.200/);
+  assert.strictEqual(res.actionFallbackCause, null);
+  assert.ok(res.actionLogScores.type > res.actionLogScores.click);
+  // Legacy cause still names the candidate fallback (back-compat).
+  assert.ok(res.fallbackCause);
+  assert.match(res.fallbackCause, /threshold/);
+  // The fallen-back candidate scores are heuristic-only (alpha := 0).
+  const pHeu = softmax([1.1, 1.1, 1.1, 1.1, 1.1]);
+  approx(res.candidateLogScores.get('a')!, Math.log(pHeu[0]));
+});
+
+test('fuseHeadScores decouples the blends: action fallback does not veto a confident candidate head', () => {
+  // Candidate blend crowns C while the action blend is uniform (top-1
+  // 1/9 < 0.25). The candidate blend still applies; only the action
+  // scores fall back to heuristics.
+  const res = fuseHeadScores({
+    headCandidateLogits: [
+      { id: 'C', logit: 5 },
+      { id: 'B', logit: 0 },
+      { id: 'A', logit: 0 }
+    ],
+    headActionLogits: uniformActionScores(0),
+    heuristicCandidates: [
+      { id: 'A', score: 1 },
+      { id: 'B', score: 1 },
+      { id: 'C', score: 1 }
+    ],
+    heuristicActionScores: uniformActionScores(0.1),
+    alpha: 0.7
+  });
+  assert.strictEqual(res.candidateFallbackCause, null);
+  assert.ok(res.actionFallbackCause, 'action blend must fall back on uniform action probs');
+  assert.match(res.actionFallbackCause, /threshold/);
+  // A pure action-threshold fallback is routine (e.g. no-target rows):
+  // it does NOT set the legacy whole-decision cause.
+  assert.strictEqual(res.fallbackCause, null);
+  assert.ok(res.candidateLogScores.get('C')! > res.candidateLogScores.get('A')!);
+  for (const a of ALL_ACTIONS) approx(res.actionLogScores[a], Math.log(1 / 9));
+});
+
+test('browserDecision decoupled fusion: a failed candidate blend no longer vetoes the action head', () => {
+  // Five identical candidates + uniform head logits -> candidate blend
+  // 0.2, below threshold. The head is confident the action is 'back'.
+  // Coupled code kept the heuristic action ('click'); decoupled code
+  // applies the action blend and answers 'back'.
+  const elements = [0, 1, 2, 3, 4].map((i) => ({ id: 'dup-' + i, role: 'button', text: 'Same', tag: 'button' }));
+  const state = { goal: 'Click the Same button', url: 'https://example.com', title: 'T', elements };
+  const headed = browserDecision({
+    state,
+    modelOutput: {
+      task: 'feature-extraction+head',
+      headCandidateLogits: elements.map((e) => ({ id: e.id, logit: 0 })),
+      headActionLogits: { ...uniformActionScores(0), back: 5 },
+      headAlpha: 0.7
+    }
+  });
+  assert.strictEqual(headed.action.action, 'back');
+  assert.ok(headed.telemetry.head!.candidateFallbackCause, 'candidate fallback must be recorded');
+  assert.strictEqual(headed.telemetry.head!.actionFallbackCause, undefined);
+});
+
+test('browserDecision keeps the model-chosen target on multi-input type actions (findSearchInput no longer clobbers)', () => {
+  // Three inputs; findSearchInput() returns the FIRST one ('search-box').
+  // The head ranks 'name-input' first. The old code let the first input
+  // win on every type action; the model's choice must win.
+  const state = {
+    goal: 'Type hello into the Full name field',
+    url: 'https://example.com/form',
+    title: 'Form',
+    elements: [
+      { id: 'search-box', tag: 'input', type: 'search', role: 'searchbox', placeholder: 'Search', name: 'q' },
+      { id: 'name-input', tag: 'input', type: 'text', role: 'textbox', placeholder: 'Full name', name: 'Full name', text: 'Full name' },
+      { id: 'email-input', tag: 'input', type: 'email', role: 'textbox', placeholder: 'Email', name: 'Email', text: 'Email' }
+    ]
+  };
+  const headed = browserDecision({
+    state,
+    modelOutput: {
+      task: 'feature-extraction+head',
+      headCandidateLogits: [
+        { id: 'search-box', logit: 0 },
+        { id: 'name-input', logit: 5 },
+        { id: 'email-input', logit: 0 }
+      ],
+      headActionLogits: { ...uniformActionScores(0), type: 5 },
+      headAlpha: 0.7
+    }
+  });
+  assert.strictEqual(headed.action.action, 'type');
+  assert.strictEqual(headed.action.targetId, 'name-input');
+});
+
+test('browserDecision joins feature-extraction candidateScores by id, never positionally (OQ-7)', () => {
+  const state = {
+    goal: 'Click the Beta button',
+    url: 'https://example.com',
+    title: 'T',
+    elements: [
+      { id: 'a-alpha', role: 'button', text: 'Alpha', tag: 'button' },
+      { id: 'b-beta', role: 'button', text: 'Beta', tag: 'button' },
+      { id: 'c-gamma', role: 'button', text: 'Gamma', tag: 'button' }
+    ]
+  };
+  // Sanity: heuristics alone rank b-beta first (it matches the goal).
+  assert.strictEqual(browserDecision({ state }).action.targetId, 'b-beta');
+  // Plain number[] scores arrive in DOM order favoring a-alpha. The
+  // heuristic-ranked list is [b-beta, a-alpha, c-gamma], so a positional
+  // zip would hand the 0.9 to b-beta; the id-join must hand it to a-alpha.
+  const byNumber = browserDecision({
+    state,
+    modelOutput: { task: 'feature-extraction', candidateScores: [0.9, 0.1, 0.1] }
+  });
+  assert.strictEqual(byNumber.action.targetId, 'a-alpha');
+  // {id, score} pairs join by id regardless of pair order.
+  const byId = browserDecision({
+    state,
+    modelOutput: {
+      task: 'feature-extraction',
+      candidateScores: [
+        { id: 'c-gamma', score: 0.1 },
+        { id: 'a-alpha', score: 0.9 },
+        { id: 'b-beta', score: 0.1 }
+      ]
+    }
+  });
+  assert.strictEqual(byId.action.targetId, 'a-alpha');
+});
+
+// ── NanoClient runner ordering + honest fallback (expert landmines 2, 4) ──
+
+test('NanoClient runs pipeline inference before the decisionRunner (no runner short-circuit)', async () => {
+  let runnerCalls = 0;
+  const runner = {
+    score: async () => {
+      runnerCalls += 1;
+      return { action: { action: 'done', explanation: 'runner' }, answers: {} };
+    }
+  };
+  const transport = {
+    infer: async () => ({
+      success: true,
+      task: 'text-classification',
+      output: { labels: [{ label: 'click', score: 0.95 }] }
+    })
+  };
+  const client = new NanoClient({ transport: transport as any, decisionRunner: runner });
+  const res = await client.planDecisionAsync(
+    'Click the Search button',
+    { url: 'https://example.com', title: 'Example Page' },
+    clickSearchState.elements as any
+  );
+  assert.strictEqual(runnerCalls, 0, 'decisionRunner must not run before pipeline inference');
+  assert.strictEqual(res.action.action, 'click');
+  assert.strictEqual(res.telemetry.fallback, undefined);
+});
+
+test('NanoClient falls back to the decisionRunner only when pipeline inference fails, and says so', async () => {
+  let runnerCalls = 0;
+  const runner = {
+    score: async () => {
+      runnerCalls += 1;
+      return { action: { action: 'done', explanation: 'runner fallback' }, answers: {} };
+    }
+  };
+  const transport = {
+    infer: async () => {
+      throw new Error('transport down');
+    }
+  };
+  const client = new NanoClient({ transport: transport as any, decisionRunner: runner });
+  const res = await client.planDecisionAsync(
+    'Click the Search button',
+    { url: 'https://example.com', title: 'Example Page' },
+    clickSearchState.elements as any
+  );
+  assert.strictEqual(runnerCalls, 1);
+  assert.strictEqual(res.action.action, 'done');
+  assert.strictEqual(res.telemetry.fallback, 'heuristic-only');
+  assert.strictEqual(res.telemetry.llmFallbackAvailable, false);
+});
+
+test('NanoClient heuristic fallback is labelled honestly (no big-LLM fallback exists)', async () => {
+  const client = new NanoClient();
+  const res = await client.planDecisionAsync(
+    'Click the Search button',
+    { url: 'https://example.com', title: 'Example Page' },
+    clickSearchState.elements as any
+  );
+  assert.strictEqual(res.action.action, 'click');
+  assert.strictEqual(res.telemetry.fallback, 'heuristic-only');
+  assert.strictEqual(res.telemetry.llmFallbackAvailable, false);
+});
+
 // ── browserDecision integration (no ONNX) ────────────────────────────
 
 const clickSearchState = {
@@ -358,10 +567,15 @@ test('browserDecision with head fields steers the target and reports head teleme
   assert.strictEqual(headed.telemetry.head!.fallbackCause, undefined);
 });
 
-test('browserDecision threshold fallback keeps heuristic outputs identical', () => {
-  // Five identical candidates + uniform head logits -> uniform blend 0.2,
-  // below the 0.25 threshold, so the fallback must leave every heuristic
-  // score untouched (answers + action identical to the head-off call).
+test('browserDecision decoupled fallback: failed candidate blend leaves the target untouched but the action blend still applies', () => {
+  // Five identical candidates + uniform head logits -> candidate blend
+  // 0.2, below the 0.25 threshold, so the TARGET must stay exactly the
+  // heuristic one. The action blend is confident enough (blended click
+  // 0.362, margin 0.26) to pass its OWN gate, so the action
+  // probabilities DO change: the uniform head dilutes the confident
+  // heuristic. That split is the decoupled fusion (bge-small lane) —
+  // the old coupled test asserted both sides identical, which the
+  // decoupled gate deliberately no longer does.
   const elements = [0, 1, 2, 3, 4].map((i) => ({ id: 'dup-' + i, role: 'button', text: 'Same', tag: 'button' }));
   const state = { goal: 'Click the Same button', url: 'https://example.com', title: 'T', elements };
   const plain = browserDecision({ state });
@@ -376,9 +590,22 @@ test('browserDecision threshold fallback keeps heuristic outputs identical', () 
   });
   assert.strictEqual(headed.telemetry.head!.used, true);
   assert.strictEqual(headed.telemetry.head!.alpha, 0.7);
-  assert.ok(headed.telemetry.head!.fallbackCause, 'fallback cause must be recorded');
-  assert.deepStrictEqual(headed.answers, plain.answers);
+  assert.ok(headed.telemetry.head!.candidateFallbackCause, 'candidate fallback cause must be recorded');
+  assert.strictEqual(headed.telemetry.head!.actionFallbackCause, undefined);
+  // Candidate side: identical to the head-off call.
+  assert.deepStrictEqual(headed.answers.targetElement, plain.answers.targetElement);
   assert.deepStrictEqual(headed.action, plain.action);
+  // Action side: the blend applied (uniform head dilutes click 0.949 -> 0.362).
+  const actionAnswer = headed.answers.actionType;
+  assert.strictEqual(actionAnswer.type, 'choice');
+  assert.strictEqual(actionAnswer.choice, 'click');
+  assert.ok(
+    Math.abs(actionAnswer.probabilities.click - 0.362) < 0.002,
+    `blended click prob should be ~0.362, got ${actionAnswer.probabilities.click}`
+  );
+  const plainActionAnswer = plain.answers.actionType;
+  assert.strictEqual(plainActionAnswer.type, 'choice');
+  assert.ok(actionAnswer.probabilities.click < plainActionAnswer.probabilities.click);
 });
 
 test('head-off bit-identity: outputs match the pristine-tree fixtures', () => {

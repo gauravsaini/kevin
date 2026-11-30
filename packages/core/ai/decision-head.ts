@@ -379,17 +379,40 @@ export interface FuseHeadScoresResult {
   /**
    * Blended log-scores per candidate id: log(max(p_final, 1e-9)).
    * Precondition: candidate ids are unique (D-L5-8); duplicates collapse
-   * in the map. Ignored by the caller when fallbackCause is non-null.
+   * in the map. When candidateFallbackCause is non-null this is the
+   * heuristic-only blend (alpha := 0 for the candidate blend).
    */
   candidateLogScores: Map<string, number>;
   /** Blended log-scores per action key (same key order as the input). */
   actionLogScores: Record<string, number>;
   /**
-   * Non-null when the blend must NOT be applied (alpha := 0 for the whole
-   * decision): the caller keeps pure-heuristic scores untouched and
-   * records this string as telemetry head.fallbackCause.
+   * Legacy whole-decision fallback (back-compat): the candidate blend's
+   * cause when the candidate blend fell back; otherwise the action
+   * blend's cause when it fell back for a STRUCTURAL reason
+   * ('missing-head-action-logits'); null otherwise. A pure
+   * action-threshold fallback does NOT set it: low action confidence is
+   * a routine per-row outcome (e.g. no-target rows) and the candidate
+   * blend may still have applied. New code should read the per-blend
+   * causes below instead.
    */
   fallbackCause: string | null;
+  /**
+   * Non-null when the CANDIDATE blend must NOT be applied (alpha := 0
+   * for the candidate blend only): the caller keeps heuristic candidate
+   * scores and records this string as telemetry
+   * head.candidateFallbackCause. The action blend is unaffected.
+   */
+  candidateFallbackCause: string | null;
+  /**
+   * Non-null when the ACTION blend must NOT be applied (alpha := 0 for
+   * the action blend only): the caller keeps heuristic action scores and
+   * records this string as telemetry head.actionFallbackCause. The
+   * candidate blend is unaffected. In particular, no-target rows
+   * (back/done/scroll/navigate/extract) are judged on the action head's
+   * own confidence: a weak candidate blend never discards a confident
+   * action head, and vice versa (decoupled fusion, bge-small lane).
+   */
+  actionFallbackCause: string | null;
 }
 
 /**
@@ -404,9 +427,14 @@ export interface FuseHeadScoresResult {
  *   p_heu  = softmax(heuristic_score + 0.1) over the full list
  *   p_final = alpha * p_head + (1 - alpha) * p_heu
  *
- * The action blend has the same form over the action keys. The fallback
- * threshold (c) applies to the candidate blend: blended top-1 prob >= 0.25
- * AND margin (top1 - top2) >= 0.03, else alpha := 0 for the WHOLE decision.
+ * The action blend has the same form over the action keys. DECOUPLED
+ * fusion (bge-small lane, expert step 3): each blend has its OWN
+ * fallback gate on its OWN blended probabilities (top-1 >= 0.25 AND
+ * margin top1-top2 >= 0.03). A failing gate zeroes alpha for that blend
+ * ONLY — the other blend still applies. The old coupled behavior (one
+ * candidate threshold discarding the action head too) is gone: for
+ * no-target rows the candidate head has no meaningful target, so its
+ * confidence is arbitrary, and it must never veto the action head.
  */
 export function fuseHeadScores(input: FuseHeadScoresInput): FuseHeadScoresResult {
   const alpha = Number.isFinite(input.alpha)
@@ -422,36 +450,32 @@ export function fuseHeadScores(input: FuseHeadScoresInput): FuseHeadScoresResult
   const pHeu = softmax(heu.map((c) => c.score + 0.1));
   const pFinal: number[] = heu.map((c, i) => alpha * (pHead.get(c.id) ?? 0) + (1 - alpha) * pHeu[i]);
 
-  // Structural guards first: without head signal the threshold could pass
-  // spuriously on a peaked heuristic distribution alone.
-  let fallbackCause: string | null = null;
+  // Candidate gate: structural guards first (without head signal the
+  // threshold could pass spuriously on a peaked heuristic distribution
+  // alone), then the confidence threshold on the BLENDED candidate probs.
+  let candidateFallbackCause: string | null = null;
   if (heu.length === 0) {
-    fallbackCause = 'no-candidates';
+    candidateFallbackCause = 'no-candidates';
   } else if (input.headCandidateLogits.length === 0) {
-    fallbackCause = 'no-head-candidates';
+    candidateFallbackCause = 'no-head-candidates';
   } else if (!heu.some((c) => pHead.has(c.id))) {
-    fallbackCause = 'head-candidates-unmatched';
+    candidateFallbackCause = 'head-candidates-unmatched';
   } else {
     const sorted = [...pFinal].sort((a, b) => b - a);
     const top1 = sorted[0];
     const top2 = sorted.length > 1 ? sorted[1] : 0;
     if (!(top1 >= HEAD_MIN_TOP1_PROB) || !(top1 - top2 >= HEAD_MIN_MARGIN)) {
-      fallbackCause =
+      candidateFallbackCause =
         `head-blend below confidence threshold (top1=${top1.toFixed(3)}, margin=${(top1 - top2).toFixed(3)})`;
     }
   }
-  if (
-    !fallbackCause &&
-    Object.keys(input.heuristicActionScores).length > 0 &&
-    !Object.keys(input.heuristicActionScores).some(
-      (k) => typeof input.headActionLogits[k] === 'number' && Number.isFinite(input.headActionLogits[k])
-    )
-  ) {
-    fallbackCause = 'missing-head-action-logits';
-  }
 
+  // A fallen-back candidate blend degrades to heuristic-only log-scores
+  // (alpha := 0 for this blend); a passing blend keeps the blended ones.
   const candidateLogScores = new Map<string, number>();
-  heu.forEach((c, i) => candidateLogScores.set(c.id, Math.log(Math.max(pFinal[i], 1e-9))));
+  heu.forEach((c, i) =>
+    candidateLogScores.set(c.id, Math.log(Math.max(candidateFallbackCause ? pHeu[i] : pFinal[i], 1e-9)))
+  );
 
   // Action blend: heuristic action scores already carry +0.1 each (a
   // constant shift is softmax-invariant, so no extra term is needed).
@@ -462,10 +486,40 @@ export function fuseHeadScores(input: FuseHeadScoresInput): FuseHeadScoresResult
     return typeof v === 'number' && Number.isFinite(v) ? v : -1e9;
   });
   const pHeadAct = softmax(headActLogits);
+  const pFinalAct: number[] = actionKeys.map((k, i) => alpha * pHeadAct[i] + (1 - alpha) * pHeuAct[i]);
+
+  // Action gate: its OWN threshold on the BLENDED action probs, evaluated
+  // independently of the candidate gate. Missing head action logits are a
+  // structural failure of this blend only.
+  let actionFallbackCause: string | null = null;
+  if (
+    actionKeys.length > 0 &&
+    !actionKeys.some(
+      (k) => typeof input.headActionLogits[k] === 'number' && Number.isFinite(input.headActionLogits[k])
+    )
+  ) {
+    actionFallbackCause = 'missing-head-action-logits';
+  } else if (actionKeys.length > 0) {
+    const sorted = [...pFinalAct].sort((a, b) => b - a);
+    const top1 = sorted[0];
+    const top2 = sorted.length > 1 ? sorted[1] : 0;
+    if (!(top1 >= HEAD_MIN_TOP1_PROB) || !(top1 - top2 >= HEAD_MIN_MARGIN)) {
+      actionFallbackCause =
+        `head action blend below confidence threshold (top1=${top1.toFixed(3)}, margin=${(top1 - top2).toFixed(3)})`;
+    }
+  }
+
   const actionLogScores: Record<string, number> = {};
   actionKeys.forEach((k, i) => {
-    actionLogScores[k] = Math.log(Math.max(alpha * pHeadAct[i] + (1 - alpha) * pHeuAct[i], 1e-9));
+    actionLogScores[k] = Math.log(Math.max(actionFallbackCause ? pHeuAct[i] : pFinalAct[i], 1e-9));
   });
 
-  return { candidateLogScores, actionLogScores, fallbackCause };
+  // Legacy whole-decision cause (back-compat): the candidate cause when
+  // the candidate blend fell back; otherwise a STRUCTURAL action cause.
+  // A pure action-threshold fallback leaves it null.
+  const fallbackCause =
+    candidateFallbackCause ??
+    (actionFallbackCause === 'missing-head-action-logits' ? actionFallbackCause : null);
+
+  return { candidateLogScores, actionLogScores, fallbackCause, candidateFallbackCause, actionFallbackCause };
 }

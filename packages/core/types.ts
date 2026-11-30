@@ -136,10 +136,30 @@ export interface DecisionModelOutput {
      * ran or was attempted). used: true exactly when the head forward
      * executed; alpha: the CONFIGURED blend weight (not the effective
      * weight after fallback); latencyMs: measured embed+head+fusion time
-     * (stamped by the caller that ran the head path); fallbackCause: set
-     * when the blend fell back to pure heuristic, naming the cause.
+     * (stamped by the caller that ran the head path); fallbackCause: the
+     * legacy whole-decision cause (candidate cause, else a structural
+     * action cause); candidateFallbackCause / actionFallbackCause: the
+     * per-blend causes under decoupled fusion — each blend falls back
+     * independently, so one may be set while the other blend applied.
      */
-    head?: { used: boolean; alpha: number; latencyMs?: number; fallbackCause?: string };
+    head?: {
+      used: boolean;
+      alpha: number;
+      latencyMs?: number;
+      fallbackCause?: string;
+      candidateFallbackCause?: string;
+      actionFallbackCause?: string;
+    };
+    /**
+     * Fallback honesty: set when the decision fell back to pure
+     * heuristics because every model path failed. Kevin has NO secondary
+     * / big-LLM fallback — the fallback is keyword heuristics only
+     * (measured: 0.6719 action acc / 0.4226 e2e on the v2 gate run), and
+     * llmFallbackAvailable is always false until a real second model is
+     * wired. Never report an "unmeasured big LLM" fallback.
+     */
+    fallback?: 'heuristic-only';
+    llmFallbackAvailable?: boolean;
   };
 }
 

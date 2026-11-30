@@ -5,6 +5,7 @@ import {
   checkWebGPU,
   isModelLoaded,
   _resetForTest,
+  resolveDtypeCandidates,
   SUPPORTED_DECISION_MODELS,
   DEFAULT_DECISION_MODEL
 } from '../src/ai/model-loader.js';
@@ -66,6 +67,34 @@ test('checkWebGPU handles mock navigator.gpu successfully', async () => {
 test('isModelLoaded returns false before any load and updates after reset', () => {
   _resetForTest();
   assert.strictEqual(isModelLoaded(), false);
+});
+
+test("resolveDtypeCandidates('auto') never tries fp16 (banned dtype)", () => {
+  // Node order (no window/document): fp32 first, then q8, then q4.
+  const node = resolveDtypeCandidates('auto');
+  assert.ok(!node.includes('fp16'), `auto must not try fp16, got [${node.join(', ')}]`);
+  assert.deepStrictEqual(node, ['fp32', 'q8', 'q4']);
+  assert.deepStrictEqual(resolveDtypeCandidates(undefined), ['fp32', 'q8', 'q4']);
+  assert.deepStrictEqual(resolveDtypeCandidates('q4'), ['q4']);
+  // An explicit fp16 stays the caller's explicit choice; only auto is gated.
+  assert.deepStrictEqual(resolveDtypeCandidates('fp16'), ['fp16']);
+});
+
+test("resolveDtypeCandidates('auto') never tries fp16 in the browser order", () => {
+  const g = globalThis as any;
+  const prevWindow = g.window;
+  const prevDocument = g.document;
+  try {
+    g.window = { document: {} };
+    const browser = resolveDtypeCandidates('auto');
+    assert.ok(!browser.includes('fp16'), `auto must not try fp16, got [${browser.join(', ')}]`);
+    assert.deepStrictEqual(browser, ['q4', 'q8', 'fp32']);
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
+  }
 });
 
 test('PipelineHarness leverages jaredpalmer/kev-0.6b decision model with WebGPU metadata', async () => {

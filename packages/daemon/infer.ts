@@ -185,7 +185,13 @@ export async function handleInferCommand(msg: any): Promise<InferCommandResponse
           output = { candidateScores };
         } else {
           const norm = normalizePipelineOutput('feature-extraction', raw);
-          output = { candidateScores: norm.candidateScores || [] };
+          // Daemon contract is ordered plain scores (number[]). The
+          // normalizer may return id-tagged pairs; unwrap those to
+          // scores (order preserved) so the type stays number[].
+          const scores = norm.candidateScores || [];
+          output = {
+            candidateScores: scores.map((s) => (typeof s === 'number' ? s : s.score))
+          };
         }
         break;
       }

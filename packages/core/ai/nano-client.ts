@@ -58,6 +58,7 @@ export interface InferRequest {
 export interface InferOutput {
   labels?: Array<{ label: string; score: number }> | string[];
   text?: string;
+  /** Transport contract: ordered cosine scores, aligned with the request's candidate order. */
   candidateScores?: number[];
   [key: string]: any;
 }
@@ -125,6 +126,14 @@ export interface NanoClientOptions {
   allowLocalModels?: boolean;
   config?: KevinFileConfig;
   onProgress?: (progress: any) => void;
+  /**
+   * Optional in-page WebGPU runner. FALLBACK ONLY: planDecisionAsync
+   * consults it AFTER head inference and real pipeline inference have
+   * both failed — never before them. A runner must never short-circuit
+   * real model weights: its score() runs heuristics + a dummy exp()
+   * shader, so letting it answer first made runPipelineInference()
+   * unreachable on main (expert landmine 2).
+   */
   decisionRunner?: any;
   transport?: InferenceTransport;
   /**
@@ -281,11 +290,20 @@ export class NanoClient {
         labels = (labels as string[]).map((l: string) => ({ label: l, score: 1.0 }));
       }
 
+      // Id-tag the transport's ordered candidate scores (OQ-7): the
+      // transport returns scores aligned with the request's candidate
+      // order (candidates.slice(0, 20)), so index i belongs to
+      // candidates[i]. browserDecision joins by id, never positionally.
+      const embedded = candidates.slice(0, 20);
+      const candidateScores = Array.isArray(output.candidateScores)
+        ? (output.candidateScores as number[]).map((score, i) => ({ id: embedded[i]?.id ?? '', score }))
+        : undefined;
+
       return {
         task: res.task || task,
         labels,
         text: output.text,
-        candidateScores: output.candidateScores,
+        candidateScores,
         raw: output
       };
     }
@@ -299,13 +317,15 @@ export class NanoClient {
       const toList = (t: any) => (t && typeof t.tolist === 'function' ? t.tolist() : t);
       const goalRaw = toList(await pipe(userCommand, { pooling: 'mean', normalize: true }));
       const goalVec: number[] = Array.isArray(goalRaw?.[0]) ? goalRaw[0] : goalRaw;
-      let candidateScores: number[] = [];
+      // Id-tagged scores (OQ-7): index i belongs to candidates[i], so the
+      // join in browserDecision is by candidate id, never positionally.
+      let candidateScores: Array<{ id: string; score: number }> = [];
       if (texts.length > 0) {
         const candRaw = toList(await pipe(texts, { pooling: 'mean', normalize: true }));
         const rows: number[][] = Array.isArray(candRaw?.[0]) && typeof candRaw[0][0] === 'number'
           ? candRaw
           : Array.isArray(candRaw?.[0]) ? candRaw.map((r: any) => (Array.isArray(r) ? r : [])) : [];
-        candidateScores = rows.map((row) => cosineSimilarity(goalVec, row));
+        candidateScores = rows.map((row, i) => ({ id: candidates[i]?.id ?? '', score: cosineSimilarity(goalVec, row) }));
       }
       return { task, candidateScores, raw: { goalDim: goalVec?.length || 0 } };
     }
@@ -422,8 +442,22 @@ export class NanoClient {
   }
 
   /**
-   * Plans action asynchronously: WebGPU runner → real pipeline weights →
-   * heuristic fallback. Never throws on model failure.
+   * Plans action asynchronously: head inference (when enabled) → real
+   * pipeline weights → WebGPU runner → heuristic fallback. Never throws
+   * on model failure.
+   *
+   * Ordering is load-bearing (expert landmine 2): the decisionRunner
+   * used to run FIRST and short-circuit everything with pure heuristics
+   * + a dummy exp() shader, which made runPipelineInference()
+   * unreachable on main. It is now consulted only AFTER real pipeline
+   * inference has failed, as a heuristic fallback — never before it.
+   *
+   * Fallback honesty (expert landmine 4): Kevin has NO secondary /
+   * big-LLM fallback. Every fallback below the pipeline path is keyword
+   * heuristics only, and its telemetry says so
+   * (fallback: 'heuristic-only', llmFallbackAvailable: false). The
+   * measured cost of that fallback on the v2 gate run was 0.6719 action
+   * acc / 0.4226 e2e — never report an "unmeasured big LLM" fallback.
    */
   async planDecisionAsync(
     userCommand: string,
@@ -484,32 +518,10 @@ export class NanoClient {
       }
     }
 
-    if (this.decisionRunner && typeof this.decisionRunner.score === 'function') {
-      try {
-        const res = await this.decisionRunner.score(
-          { url: pageContext?.url || '', title: pageContext?.title || '', elements: candidates },
-          userCommand
-        );
-        if (res && res.action) {
-          return withHeadError({
-            answers: res.answers || {},
-            action: res.action,
-            telemetry: {
-              model: this.modelId,
-              family: 'webgpu',
-              mode: this.mode,
-              contract: '/v1/systemone',
-              forwardCalls: 1,
-              schemaGuaranteed: true,
-              provider: res.provider || 'webgpu',
-              adapter: res.adapter
-            }
-          });
-        }
-      } catch {}
-    }
-
-    // Real-weights path: fuse live pipeline output into the decision.
+    // Real-weights path FIRST: fuse live pipeline output into the
+    // decision. This must run before the decisionRunner (below): the
+    // runner answers with heuristics alone, so consulting it first made
+    // this path unreachable on main.
     try {
       const modelOutput = await this.runPipelineInference(userCommand, pageContext, candidates);
       const pipe = this.generator;
@@ -539,9 +551,50 @@ export class NanoClient {
         }
       });
     } catch {
-      // Offline / no-GPU / download failure → deterministic fallback.
+      // Pipeline unavailable (offline / no-GPU / download failure) →
+      // fall through to the runner, then to deterministic heuristics.
     }
-    return withHeadError(this.planDecision(userCommand, pageContext, candidates, questions));
+
+    // WebGPU runner as a FALLBACK ONLY (heuristics + GPU argmax; no real
+    // model weights). Runs only when pipeline inference failed above.
+    if (this.decisionRunner && typeof this.decisionRunner.score === 'function') {
+      try {
+        const res = await this.decisionRunner.score(
+          { url: pageContext?.url || '', title: pageContext?.title || '', elements: candidates },
+          userCommand
+        );
+        if (res && res.action) {
+          return withHeadError({
+            answers: res.answers || {},
+            action: res.action,
+            telemetry: {
+              model: this.modelId,
+              family: 'webgpu',
+              mode: this.mode,
+              contract: '/v1/systemone',
+              forwardCalls: 1,
+              schemaGuaranteed: true,
+              provider: res.provider || 'webgpu',
+              adapter: res.adapter,
+              fallback: 'heuristic-only',
+              llmFallbackAvailable: false
+            }
+          });
+        }
+      } catch {}
+    }
+
+    // Deterministic heuristic fallback (no model, no LLM — see the doc
+    // comment above for its measured accuracy).
+    const heuristic = this.planDecision(userCommand, pageContext, candidates, questions);
+    return withHeadError({
+      ...heuristic,
+      telemetry: {
+        ...heuristic.telemetry,
+        fallback: 'heuristic-only',
+        llmFallbackAvailable: false
+      }
+    });
   }
 
   /**

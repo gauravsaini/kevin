@@ -225,6 +225,26 @@ function findSearchInput(candidates: DOMElementCandidate[], pageContext: { url?:
   return input?.id || null;
 }
 
+/**
+ * Whether an element can receive typed text. A `type` action must never
+ * land on a checkbox, button, or other non-text control: the heuristic
+ * target ranking can crown one (an exact-match 'Search' button outranks
+ * the searchbox; a checkbox ties a text input and wins on DOM order),
+ * so the target guard below filters those out before trusting the
+ * model's choice.
+ */
+function isTextInputTarget(c: DOMElementCandidate | undefined): boolean {
+  if (!c) return false;
+  if (/^(checkbox|radio|button|submit|reset|file|hidden|image)$/i.test(c.type || '')) return false;
+  return (
+    c.tag === 'textarea' ||
+    c.tag === 'input' ||
+    c.role === 'textbox' ||
+    c.role === 'searchbox' ||
+    c.role === 'combobox'
+  );
+}
+
 export interface BrowserDecisionParams {
   state?: {
     goal?: string;
@@ -252,8 +272,14 @@ export interface ModelOutputForDecision {
   labels?: Array<{ label: string; score: number }>;
   /** text-generation: decoded text (JSON action payload preferred) */
   text?: string;
-  /** feature-extraction: per-candidate scores aligned with state.elements order */
-  candidateScores?: number[];
+  /**
+   * feature-extraction: per-candidate cosine scores, joined to candidates
+   * BY ID — never positionally (OQ-7). Preferred form is {id, score}
+   * pairs. A plain number[] is accepted for transports that only return
+   * ordered scores: it is joined through state.elements order (index j
+   * belongs to elements[j]), NOT through the heuristic-ranked order.
+   */
+  candidateScores?: number[] | Array<{ id: string; score: number }>;
   /**
    * Decision-head fusion (Phase 1): head logits joined by candidate ID —
    * never positionally (OQ-7). Only the head path sets these fields.
@@ -445,10 +471,15 @@ export function browserDecision({
   const candidateScores = scoreCandidateElements(goal, snapshot);
 
   // ── Decision-head fusion (Phase 1) ─────────────────────────────────
-  // Id-joined probability-space blend, computed once: the fallback
-  // threshold verdict zeroes alpha for the WHOLE decision (both blends),
-  // so the action blend must wait for it. When no head fields are present
-  // (head off) headFusion stays null and every score below is untouched.
+  // Id-joined probability-space blend, computed once. DECOUPLED fusion
+  // (bge-small lane): each blend has its OWN fallback gate. The candidate
+  // gate zeroes alpha for the candidate blend only; the action gate does
+  // the same for the action blend only. A weak candidate blend never
+  // discards a confident action head (the old coupled behavior did, which
+  // cost 13 action rows on val: no-target rows have no meaningful
+  // candidate target, so candidate confidence there is arbitrary). When
+  // no head fields are present (head off) headFusion stays null and every
+  // score below is untouched.
   let headFusion: FuseHeadScoresResult | null = null;
   let headAlpha = HEAD_DEFAULT_ALPHA;
   if (modelOutput?.headCandidateLogits?.length && modelOutput?.headActionLogits) {
@@ -463,7 +494,7 @@ export function browserDecision({
       heuristicActionScores: actionScores,
       alpha: headAlpha
     });
-    if (!headFusion.fallbackCause) {
+    if (!headFusion.actionFallbackCause) {
       actionScores = headFusion.actionLogScores;
     }
   }
@@ -490,14 +521,33 @@ export function browserDecision({
   let targetAnswer: DecisionChoiceAnswer | null = null;
   // candidateScores was computed above (hoisted for the head fusion).
 
-  // Fuse feature-extraction candidate scores (aligned with elements order).
-  // Cosine deltas are small ([-1, 1]) vs heuristic logits (~0-10), so scale
-  // up to let real weights steer when present (same strength as generation).
+  // Fuse feature-extraction candidate scores, joined BY CANDIDATE ID
+  // (OQ-7). candidateScores here is the heuristic-RANKED list, so a
+  // positional zip would apply each embedding score to the wrong element
+  // whenever ranking differs from DOM order. {id, score} pairs join
+  // directly; a plain number[] joins through state.elements order
+  // (index j belongs to elements[j]). Scores for unknown ids are
+  // ignored; candidates with no embedding score keep their heuristic
+  // score. Cosine deltas are small ([-1, 1]) vs heuristic logits
+  // (~0-10), so scale up to let real weights steer when present (same
+  // strength as generation).
   if (modelOutput?.candidateScores?.length && candidateScores.length > 0) {
     const emb = modelOutput.candidateScores;
+    const embById = new Map<string, number>();
+    if (emb.length > 0 && typeof emb[0] === 'object' && emb[0] !== null) {
+      for (const s of emb as Array<{ id: string; score: number }>) {
+        if (typeof s?.id === 'string' && Number.isFinite(s.score)) embById.set(s.id, s.score);
+      }
+    } else {
+      (emb as number[]).forEach((score, j) => {
+        const id = snapshot.elements[j]?.id;
+        if (typeof id === 'string' && Number.isFinite(score)) embById.set(id, score);
+      });
+    }
     const scale = 8;
-    for (let i = 0; i < candidateScores.length && i < emb.length; i++) {
-      if (Number.isFinite(emb[i])) candidateScores[i].score += emb[i] * scale;
+    for (const c of candidateScores) {
+      const s = embById.get(c.id);
+      if (s !== undefined) c.score += s * scale;
     }
     candidateScores.sort((a, b) => b.score - a.score);
   }
@@ -512,10 +562,11 @@ export function browserDecision({
       candidateScores[0].score += 8;
     }
   }
-  // Apply the head candidate blend (id-joined; computed above). On fallback
-  // the heuristic scores stand untouched. Re-sort: blended scores reorder
-  // the list, and the target block below slices the top 10.
-  if (headFusion && !headFusion.fallbackCause) {
+  // Apply the head candidate blend (id-joined; computed above). On
+  // candidate fallback the heuristic scores stand untouched. Re-sort:
+  // blended scores reorder the list, and the target block below slices
+  // the top 10.
+  if (headFusion && !headFusion.candidateFallbackCause) {
     for (const c of candidateScores) {
       const blended = headFusion.candidateLogScores.get(c.id);
       if (blended !== undefined) c.score = blended;
@@ -567,7 +618,22 @@ export function browserDecision({
       payload.url = `https://www.google.com/search?q=${encodeURIComponent(text)}`;
       payload.explanation = `Search Google for "${text}"`;
     } else {
-      payload.targetId = searchInputId || targetAnswer?.choice || null;
+      // The model's chosen target wins — but only when it names a
+      // plausible TEXT input. findSearchInput() used to win outright,
+      // which silently clobbered the model's choice on every multi-input
+      // type action (e.g. 'Full name' lost to the first input). A blanket
+      // flip the other way is wrong too: the heuristic ranking can crown
+      // a non-text element (an exact-match 'Search' button outranks the
+      // searchbox; a checkbox ties a text input and wins on DOM order),
+      // so a non-text model choice falls through to findSearchInput,
+      // which filters non-text inputs out. Last resort is the model's
+      // choice itself (no text input exists at all).
+      const modelTargetEl = snapshot.elements.find((e) => e.id === targetAnswer?.choice);
+      payload.targetId =
+        (modelTargetEl && isTextInputTarget(modelTargetEl) ? targetAnswer?.choice : null) ||
+        searchInputId ||
+        targetAnswer?.choice ||
+        null;
       payload.text = text;
       payload.pressEnter = isSubmitIntent;
       payload.explanation = `Type "${text}" into ${payload.targetId}`;
@@ -663,12 +729,21 @@ export function browserDecision({
     // Head telemetry (Phase 1): present only when head fields were fused.
     // used=true exactly when the head forward executed; alpha is the
     // CONFIGURED weight; latencyMs is stamped by the head-path caller.
+    // Decoupled fusion: each blend reports its own fallback cause when
+    // it fell back; fallbackCause is the legacy whole-decision cause
+    // (candidate cause, else a structural action cause).
     ...(headFusion
       ? {
           head: {
             used: true,
             alpha: headAlpha,
-            ...(headFusion.fallbackCause ? { fallbackCause: headFusion.fallbackCause } : {})
+            ...(headFusion.fallbackCause ? { fallbackCause: headFusion.fallbackCause } : {}),
+            ...(headFusion.candidateFallbackCause
+              ? { candidateFallbackCause: headFusion.candidateFallbackCause }
+              : {}),
+            ...(headFusion.actionFallbackCause
+              ? { actionFallbackCause: headFusion.actionFallbackCause }
+              : {})
           }
         }
       : {})
