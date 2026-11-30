@@ -96,6 +96,18 @@ test("resolveDtypeCandidates('fp16') falls back to fp32, other explicit dtypes p
   assert.deepStrictEqual(resolveDtypeCandidates('q4'), ['q4']);
 });
 
+test("resolveDtypeCandidates trims input and bans the fp16 dtype family (P2-4)", () => {
+  // Whitespace must not smuggle a banned dtype through as a literal.
+  assert.deepStrictEqual(resolveDtypeCandidates(' fp16 '), ['fp32']);
+  assert.deepStrictEqual(resolveDtypeCandidates(' fp32 '), ['fp32']);
+  assert.deepStrictEqual(resolveDtypeCandidates(' q8 '), ['q8']);
+  assert.deepStrictEqual(resolveDtypeCandidates(' auto '), ['fp32', 'q8', 'q4']);
+  // fp16-derived transformers.js dtypes never run either.
+  for (const d of ['float16', 'FLOAT16', 'q4f16', 'q2f16', 'q1f16', ' float16 ']) {
+    assert.deepStrictEqual(resolveDtypeCandidates(d), ['fp32'], `${d} must fall back to fp32`);
+  }
+});
+
 test("resolveDtypeCandidates('auto') never tries fp16 in the browser order", () => {
   const g = globalThis as any;
   const prevWindow = g.window;
@@ -146,6 +158,38 @@ test('parseModelRef pins the gate-verified bge-small revision + dtype unless exp
     const laya = parseModelRef('receptron/laya-onnx');
     assert.strictEqual(laya.revision, 'main');
     assert.strictEqual(laya.dtype, 'auto');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("parseModelRef treats dtype 'auto' as non-explicit, so the bge-small q8 pin still applies (P1-1)", () => {
+  // 'auto' means "no preference", not an explicit dtype: a bare 'auto'
+  // in defaults, env, '#auto', or { dtype: 'auto' } must not defeat the
+  // gate-pinned q8 — otherwise the daemon INFER path silently downloads
+  // remote fp32 weights when the local bundle is q8-only.
+  const saved: Record<string, string | undefined> = {};
+  for (const k of ['KEVIN_MODEL', 'KEVIN_REVISION', 'KEVIN_DTYPE', 'KEVIN_TASK', 'KEVIN_DEVICE']) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  try {
+    assert.strictEqual(parseModelRef('Xenova/bge-small-en-v1.5', { dtype: 'auto' }).dtype, 'q8');
+    assert.strictEqual(parseModelRef({ id: 'Xenova/bge-small-en-v1.5', dtype: 'auto' }).dtype, 'q8');
+    assert.strictEqual(parseModelRef('Xenova/bge-small-en-v1.5#auto').dtype, 'q8');
+    assert.strictEqual(parseModelRef('Xenova/bge-small-en-v1.5#AUTO').dtype, 'q8');
+    process.env.KEVIN_DTYPE = 'auto';
+    assert.strictEqual(parseModelRef('Xenova/bge-small-en-v1.5').dtype, 'q8');
+    delete process.env.KEVIN_DTYPE;
+    // A concrete dtype still wins over the pin, and the revision pin
+    // still applies when only the dtype was made explicit.
+    const explicit = parseModelRef('Xenova/bge-small-en-v1.5', { dtype: 'fp32' });
+    assert.strictEqual(explicit.dtype, 'fp32');
+    assert.strictEqual(explicit.revision, 'ea104dacec62c0de699686887e3f920caeb4f3e3');
+    assert.strictEqual(parseModelRef('Xenova/bge-small-en-v1.5#q4').dtype, 'q4');
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];

@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Train the Kevin decision head on frozen embeddings (DESIGN 2.2/2.5/2.7).
 
+PHASE-1 LEGACY (expert review 30 Nov 2026, P2-4): this script trains the
+Phase 1 head into models/kevin-head-v1/ from Phase 1 data/dataset.jsonl.
+It does NOT implement the Gate Spec v3 tie-break rule and must NOT be
+reused for a v4 / head_v2 training run without updating the recipe (seed
+selection, tie-break, out-dir) first. The shipped head_v2 (seed 7,
+models/kevin-head-v2/) was produced by the bge-small-shortcut path, not
+by this script; this file is kept for provenance only.
+
 Locked recipe (DESIGN 2.5; train_log.json records every value):
   frozen q8 embeddings (Node canonical call, precomputed by L3), 3 seeds
   (42, 1, 7), median-dev ships, AdamW lr 1e-3 / betas (0.9, 0.999) /
@@ -695,13 +703,13 @@ def p3_compare(torch_cand, torch_act, ort_cand, ort_act, gold_c, gold_a, rank_ma
 # ------------------------------------------------------------------ main ---
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Train the Kevin decision head (DESIGN 2.5).")
+    ap = argparse.ArgumentParser(description="Train the Kevin decision head (DESIGN 2.5). [PHASE-1 LEGACY: trains the Phase 1 head only; see module docstring before reusing for any v4/head_v2 run.]")
     ap.add_argument(
         "--smoke",
         action="store_true",
         help="validation-only: seed 42, 3 epochs; artifacts still written to --out-dir",
     )
-    ap.add_argument("--out-dir", default=None, help="output dir (default: models/kevin-head-v1)")
+    ap.add_argument("--out-dir", default=None, help="output dir (default: models/kevin-head-v1 — the Phase 1 output dir; never the shipped models/kevin-head-v2/ without updating the recipe first)")
     args = ap.parse_args(argv)
     t0 = time.time()
     if args.smoke and not args.out_dir:

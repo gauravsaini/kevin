@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 /**
- * scripts/eval_head.mjs — L6 dev-eval + ONE gate run (Kevin Phase 1, unlazy leaf 1.1.6).
+ * scripts/eval_head.mjs — PHASE-1 LEGACY, RETIRED (expert review 30 Nov 2026, P2-4).
+ *
+ * This script evaluates the PHASE 1 head (models/kevin-head-v1/) against
+ * the Phase 1 splits — NOT the shipped head_v2 (Gate v3 SHIP). It is
+ * retired: running it by accident would gate/report the wrong weights
+ * (same byte size, different weights). Gate v3 used
+ * kevin-decision/gate-v3-run/gate_eval_v3.mts instead.
+ *
+ * L6 dev-eval + ONE gate run (Kevin Phase 1, unlazy leaf 1.1.6).
  *
  * Run ONLY via tsx from the repo root (the imports below are .ts sources):
  *   corepack pnpm exec tsx scripts/eval_head.mjs --split dev [--out PATH] [--skip-verify]
@@ -83,6 +91,20 @@ import {
 } from '../packages/core/ai/decision-head.js';
 import { rankWithEmbeddings, cosineSimilarity } from '../packages/core/ai/decision-model.js';
 import { rankCandidates } from '../packages/core/perception/decision-engine.js';
+
+// ── PHASE-1 LEGACY GUARD (expert review 30 Nov 2026, P2-4) ─────────────
+// This script reads the Phase 1 head (models/kevin-head-v1/head_fp32.onnx),
+// NOT the shipped head_v2. It refuses to run unless explicitly re-enabled
+// for a historical re-check:
+//   KEVIN_ALLOW_PHASE1_EVAL=1 tsx scripts/eval_head.mjs --split dev
+// Do not point it at data-v3/; Gate v3 used gate_eval_v3.mts instead.
+if (process.env.KEVIN_ALLOW_PHASE1_EVAL !== '1') {
+  console.error(
+    'REFUSED: scripts/eval_head.mjs is Phase-1-legacy (it reads models/kevin-head-v1/head_fp32.onnx, not the shipped head_v2). ' +
+    'Set KEVIN_ALLOW_PHASE1_EVAL=1 to run a historical re-check anyway.'
+  );
+  process.exit(2);
+}
 
 // Cold-start clock: first statement after imports (module evaluation of the
 // imports above is excluded; the child measures model load + first decision).

@@ -99,7 +99,7 @@ export const MCP_TOOLS = [
         },
         dtype: {
           type: 'string',
-          description: 'Optional data type (e.g. fp32, fp16, q8, q4)'
+          description: 'Optional data type (e.g. fp32, q8, q4)'
         }
       },
       required: ['task', 'input']

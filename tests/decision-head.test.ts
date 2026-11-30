@@ -31,9 +31,7 @@ import {
 } from '../packages/core/ai/embedding-cache.js';
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const headOnnxPath = path.join(repoRoot, 'models', 'kevin-head-v1', 'head_fp32.onnx');
 const embedderOnnxPath = path.join(repoRoot, 'models', 'Xenova', 'bge-small-en-v1.5', 'onnx', 'model_quantized.onnx');
-const hasHeadOnnx = fs.existsSync(headOnnxPath);
 const hasEmbedder = fs.existsSync(embedderOnnxPath);
 // Shipped head_v2 (Gate v3 SHIP): the default head path the runtime uses.
 const headV2OnnxPath = path.join(repoRoot, 'models', 'kevin-head-v2', 'head_v2_fp32.onnx');
@@ -702,15 +700,15 @@ test('loadHeadSession memoises failure: same rejected promise on repeat calls', 
   _resetHeadSessionsForTest();
 });
 
-(hasHeadOnnx ? test : test.skip)(
+(hasHeadV2 ? test : test.skip)(
   'real head session runs runHead with contract shapes',
   async () => {
     _resetHeadSessionsForTest();
-    const s1 = loadHeadSession(headOnnxPath);
-    const s2 = loadHeadSession(headOnnxPath);
+    const s1 = loadHeadSession(headV2OnnxPath);
+    const s2 = loadHeadSession(headV2OnnxPath);
     assert.strictEqual(s1, s2);
     const session = await s1;
-    assert.strictEqual(session.modelPath, headOnnxPath);
+    assert.strictEqual(session.modelPath, headV2OnnxPath);
     const goalEmb = new Float32Array(384).fill(0.05);
     const candEmbs = [0, 1, 2].map(() => new Float32Array(384).fill(0.05));
     const feats = [0, 1, 2].map(() => new Array(16).fill(0.1));
@@ -762,7 +760,7 @@ test('NanoClient reports the default alpha when configured alpha is NaN', async 
   _resetHeadSessionsForTest();
 });
 
-(hasHeadOnnx && hasEmbedder ? test : test.skip)(
+(hasHeadV2 && hasEmbedder ? test : test.skip)(
   'NanoClient head path runs end to end with real weights',
   { timeout: 300000 },
   async () => {
@@ -775,7 +773,7 @@ test('NanoClient reports the default alpha when configured alpha is NaN', async 
       dtype: 'q8',
       device: 'cpu',
       localBundle: 'models',
-      head: { enabled: true, modelPath: headOnnxPath, alpha: 0.7 }
+      head: { enabled: true, modelPath: headV2OnnxPath, alpha: 0.7 }
     });
     const res = await client.planDecisionAsync(
       'Click the Search button',
@@ -825,6 +823,14 @@ test('shipped head_v2 constants point at the v2 path, never the Phase 1 path', (
   );
   assert.strictEqual(expectedHeadSha256('models/kevin-head-v1/head_fp32.onnx'), null);
   assert.strictEqual(expectedHeadSha256('/nonexistent-dir-xyz/head2.onnx'), null);
+  // P2-2: path normalisation + '/' boundary. Unnormalised spellings of
+  // the shipped path still resolve; prefix-attached names do not match.
+  assert.strictEqual(expectedHeadSha256('models//kevin-head-v2/head_v2_fp32.onnx'), HEAD_V2_FP32_SHA256);
+  assert.strictEqual(expectedHeadSha256('models/kevin-head-v2/./head_v2_fp32.onnx'), HEAD_V2_FP32_SHA256);
+  assert.strictEqual(expectedHeadSha256('./models/kevin-head-v2/head_v2_fp32.onnx'), HEAD_V2_FP32_SHA256);
+  assert.strictEqual(expectedHeadSha256('models\\kevin-head-v2\\head_v2_fp32.onnx'), HEAD_V2_FP32_SHA256);
+  assert.strictEqual(expectedHeadSha256('xmodels/kevin-head-v2/head_v2_fp32.onnx'), null);
+  assert.strictEqual(expectedHeadSha256('foo_models/kevin-head-v2/head_v2_fp32.onnx'), null);
 });
 
 (hasHeadV2 ? test : test.skip)(
@@ -871,58 +877,291 @@ test('shipped head_v2 constants point at the v2 path, never the Phase 1 path', (
   'NanoClient head is ON by default on the bge-small path (no head options)',
   { timeout: 300000 },
   async () => {
-    // The ship behaviour: a bge-small client with NO head options runs the
-    // head from the default path (head_v2 fp32, SHA-verified on load).
+    // The ship behaviour, on a truly BARE client: no explicit revision,
+    // dtype, task, or localBundle — the registry pins (revision ea104…,
+    // dtype q8) and the head default-ON must come from the code, not
+    // from the caller's options. KEVIN_* env must not leak in either
+    // (KEVIN_HEAD=0 would switch the head off; KEVIN_DTYPE=fp32 would
+    // defeat the q8 pin and fetch remote weights).
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const k of ['KEVIN_HEAD', 'KEVIN_MODEL', 'KEVIN_REVISION', 'KEVIN_DTYPE', 'KEVIN_TASK', 'KEVIN_DEVICE', 'KEVIN_LOCAL_MODEL_PATH']) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      _resetHeadSessionsForTest();
+      resetModelLoader();
+      const client = new NanoClient({ model: 'Xenova/bge-small-en-v1.5', device: 'cpu' });
+      assert.strictEqual(client.modelConfig.revision, 'ea104dacec62c0de699686887e3f920caeb4f3e3');
+      assert.strictEqual(client.modelConfig.dtype, 'q8');
+      const res = await client.planDecisionAsync(
+        'Click the Search button',
+        { url: 'https://example.com', title: 'Example Page' },
+        clickSearchState.elements as any
+      );
+      assert.ok(res.action.action, 'must return a valid action');
+      assert.strictEqual(res.telemetry.family, 'bge-head');
+      assert.strictEqual(res.telemetry.head!.used, true);
+      assert.strictEqual(res.telemetry.head!.alpha, 0.7);
+      assert.ok(Number.isFinite(res.telemetry.head!.latencyMs));
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      _resetHeadSessionsForTest();
+    }
+  }
+);
+
+(hasHeadV2 && hasEmbedder ? test : test.skip)(
+  'NanoClient head-off (enabled:false) suppresses the head on the bge-small path (no transport)',
+  { timeout: 300000 },
+  async () => {
+    // P1-3: head:{enabled:false} must suppress runHeadInference ON ITS
+    // OWN — the old test passed a failing transport alongside, and the
+    // transport carve-out already disabled the head, so deleting the
+    // `enabled:false` check would not have failed any test. Here there
+    // is no transport and the encoder is real: with the check deleted,
+    // the head runs and telemetry.head.used becomes true.
+    const prevHead = process.env.KEVIN_HEAD;
+    delete process.env.KEVIN_HEAD;
+    try {
+      _resetHeadSessionsForTest();
+      resetModelLoader();
+      const client = new NanoClient({
+        model: 'Xenova/bge-small-en-v1.5',
+        device: 'cpu',
+        head: { enabled: false }
+      });
+      const res = await client.planDecisionAsync(
+        'Click the Search button',
+        { url: 'https://example.com', title: 'Example Page' },
+        clickSearchState.elements as any
+      );
+      assert.ok(res.action.action, 'must return a valid action');
+      assert.strictEqual(res.telemetry.head, undefined);
+      assert.strictEqual(res.telemetry.family, 'bge');
+    } finally {
+      if (prevHead === undefined) delete process.env.KEVIN_HEAD;
+      else process.env.KEVIN_HEAD = prevHead;
+      _resetHeadSessionsForTest();
+    }
+  }
+);
+
+test('NanoClient head-off (enabled:false) with no encoder is the heuristic decision', async () => {
+  // Same suppression proof as above, but with the encoder stubbed out:
+  // the decision must be exactly the pure heuristic one, with no head
+  // telemetry at all (distinct from a failed head attempt, which stamps
+  // head.used=false).
+  const prevHead = process.env.KEVIN_HEAD;
+  delete process.env.KEVIN_HEAD;
+  try {
     _resetHeadSessionsForTest();
-    resetModelLoader();
     const client = new NanoClient({
       model: 'Xenova/bge-small-en-v1.5',
-      revision: 'ea104dacec62c0de699686887e3f920caeb4f3e3',
-      task: 'feature-extraction',
-      dtype: 'q8',
       device: 'cpu',
-      localBundle: 'models'
+      head: { enabled: false }
+    });
+    (client as any).getSession = async () => {
+      throw new Error('stubbed: no encoder');
+    };
+    const res = await client.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.strictEqual(res.telemetry.head, undefined);
+    assert.strictEqual(res.telemetry.fallback, 'heuristic-only');
+    assert.strictEqual(res.telemetry.llmFallbackAvailable, false);
+    const heuristic = browserDecision({ state: clickSearchState });
+    assert.deepStrictEqual(res.action, heuristic.action);
+  } finally {
+    if (prevHead === undefined) delete process.env.KEVIN_HEAD;
+    else process.env.KEVIN_HEAD = prevHead;
+    _resetHeadSessionsForTest();
+  }
+});
+
+// Tampered copy of the shipped head_v2 fp32 file, under a path that ends
+// in the shipped default path (so expectedHeadSha256 pins it) but with
+// one flipped byte (so the SHA assert rejects it).
+function makeTamperedHeadV2(): { tmp: string; tamperedPath: string } {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kevin-head-v2-tamper-'));
+  const tamperedDir = path.join(tmp, 'models', 'kevin-head-v2');
+  fs.mkdirSync(tamperedDir, { recursive: true });
+  const tamperedPath = path.join(tamperedDir, 'head_v2_fp32.onnx');
+  const bytes = fs.readFileSync(headV2OnnxPath);
+  bytes[bytes.length - 1] ^= 0xff;
+  fs.writeFileSync(tamperedPath, bytes);
+  return { tmp, tamperedPath };
+}
+
+(hasHeadV2 ? test : test.skip)(
+  'NanoClient planDecisionAsync with a tampered head falls back to heuristics (pipeline also fails)',
+  async () => {
+    // P1-3: the SHA-mismatch path through the real decision entry point.
+    // Head fails (SHA mismatch) AND the pipeline fails (no WebGPU on
+    // Node for the default model), so the decision is pure heuristics.
+    const prevHead = process.env.KEVIN_HEAD;
+    delete process.env.KEVIN_HEAD;
+    const { tmp, tamperedPath } = makeTamperedHeadV2();
+    try {
+      _resetHeadSessionsForTest();
+      const client = new NanoClient({ head: { enabled: true, modelPath: tamperedPath } });
+      const res = await client.planDecisionAsync(
+        'Click the Search button',
+        { url: 'https://example.com', title: 'Example Page' },
+        clickSearchState.elements as any
+      );
+      assert.strictEqual(res.telemetry.head!.used, false);
+      assert.match(res.telemetry.head!.fallbackCause || '', /SHA mismatch/);
+      assert.strictEqual(res.telemetry.fallback, 'heuristic-only');
+      assert.strictEqual(res.telemetry.llmFallbackAvailable, false);
+      assert.strictEqual(res.action.action, 'click');
+      assert.strictEqual(res.action.targetId, 'btn-search');
+    } finally {
+      if (prevHead === undefined) delete process.env.KEVIN_HEAD;
+      else process.env.KEVIN_HEAD = prevHead;
+      _resetHeadSessionsForTest();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+);
+
+(hasHeadV2 && hasEmbedder ? test : test.skip)(
+  'NanoClient planDecisionAsync with a tampered head falls back to the pipeline (encoder healthy)',
+  { timeout: 300000 },
+  async () => {
+    // Same SHA mismatch, healthy encoder: the pipeline answers with
+    // cosine-only (family 'bge') — pure heuristics run only when the
+    // pipeline fails too (P2-3 chain: head → pipeline → runner →
+    // heuristic, not head → heuristic).
+    const prevHead = process.env.KEVIN_HEAD;
+    delete process.env.KEVIN_HEAD;
+    const { tmp, tamperedPath } = makeTamperedHeadV2();
+    try {
+      _resetHeadSessionsForTest();
+      resetModelLoader();
+      const client = new NanoClient({
+        model: 'Xenova/bge-small-en-v1.5',
+        device: 'cpu',
+        head: { enabled: true, modelPath: tamperedPath }
+      });
+      const res = await client.planDecisionAsync(
+        'Click the Search button',
+        { url: 'https://example.com', title: 'Example Page' },
+        clickSearchState.elements as any
+      );
+      assert.strictEqual(res.telemetry.head!.used, false);
+      assert.match(res.telemetry.head!.fallbackCause || '', /SHA mismatch/);
+      assert.strictEqual(res.telemetry.family, 'bge');
+      assert.strictEqual(res.telemetry.fallback, undefined);
+      assert.strictEqual(res.telemetry.llmFallbackAvailable, undefined);
+    } finally {
+      if (prevHead === undefined) delete process.env.KEVIN_HEAD;
+      else process.env.KEVIN_HEAD = prevHead;
+      _resetHeadSessionsForTest();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+);
+
+test('NanoClient head is OFF by default on non-bge models (MiniLM) and bare clients', async () => {
+  // P1-2: default-ON is scoped to Xenova/bge-small-en-v1.5. MiniLM also
+  // emits 384-dim vectors (it would pass the head shape check and feed
+  // foreign embeddings into head_v2), and bare new NanoClient() is
+  // receptron/laya-onnx — both must stay head-off unless explicitly
+  // opted in. The encoder is stubbed out: with the old unscoped
+  // default-ON, the head would be attempted and stamp head.used=false.
+  const prevHead = process.env.KEVIN_HEAD;
+  delete process.env.KEVIN_HEAD;
+  try {
+    _resetHeadSessionsForTest();
+    const minilm = new NanoClient({ model: 'Xenova/all-MiniLM-L6-v2', device: 'cpu' });
+    (minilm as any).getSession = async () => {
+      throw new Error('stubbed: no encoder');
+    };
+    const resMini = await minilm.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.strictEqual(resMini.telemetry.head, undefined);
+    assert.strictEqual(resMini.telemetry.fallback, 'heuristic-only');
+    const bare = new NanoClient();
+    (bare as any).getSession = async () => {
+      throw new Error('stubbed: no encoder');
+    };
+    const resBare = await bare.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.strictEqual(resBare.telemetry.head, undefined);
+    assert.strictEqual(resBare.telemetry.fallback, 'heuristic-only');
+  } finally {
+    if (prevHead === undefined) delete process.env.KEVIN_HEAD;
+    else process.env.KEVIN_HEAD = prevHead;
+    _resetHeadSessionsForTest();
+  }
+});
+
+test('KEVIN_HEAD=1 overrides head:{enabled:false} (head is attempted)', async () => {
+  // Env wins over options: with KEVIN_HEAD=1 the head is attempted even
+  // though head.enabled is false — so telemetry.head is stamped
+  // used:false (the stubbed encoder fails the attempt), not undefined.
+  const prev = process.env.KEVIN_HEAD;
+  process.env.KEVIN_HEAD = '1';
+  try {
+    _resetHeadSessionsForTest();
+    const client = new NanoClient({
+      model: 'Xenova/bge-small-en-v1.5',
+      device: 'cpu',
+      head: { enabled: false }
+    });
+    (client as any).getSession = async () => {
+      throw new Error('stubbed: no encoder');
+    };
+    const res = await client.planDecisionAsync(
+      'Click the Search button',
+      { url: 'https://example.com', title: 'Example Page' },
+      clickSearchState.elements as any
+    );
+    assert.strictEqual(res.telemetry.head!.used, false);
+    assert.ok(res.telemetry.head!.fallbackCause, 'head attempt must be recorded');
+  } finally {
+    if (prev === undefined) delete process.env.KEVIN_HEAD;
+    else process.env.KEVIN_HEAD = prev;
+    _resetHeadSessionsForTest();
+  }
+});
+
+test('KEVIN_HEAD=false overrides head:{enabled:true} (head never attempted)', async () => {
+  // Env wins the other way too: KEVIN_HEAD=false disables the head even
+  // when explicitly enabled — telemetry.head stays undefined, NOT
+  // used:false (no attempt at all, not even against the bad model path).
+  const prev = process.env.KEVIN_HEAD;
+  process.env.KEVIN_HEAD = 'false';
+  try {
+    _resetHeadSessionsForTest();
+    const client = new NanoClient({
+      head: { enabled: true, modelPath: '/nonexistent-dir-xyz/head-kevinfalse.onnx' }
     });
     const res = await client.planDecisionAsync(
       'Click the Search button',
       { url: 'https://example.com', title: 'Example Page' },
       clickSearchState.elements as any
     );
-    assert.ok(res.action.action, 'must return a valid action');
-    assert.strictEqual(res.telemetry.family, 'bge-head');
-    assert.strictEqual(res.telemetry.head!.used, true);
-    assert.strictEqual(res.telemetry.head!.alpha, 0.7);
-    assert.ok(Number.isFinite(res.telemetry.head!.latencyMs));
+    assert.strictEqual(res.telemetry.head, undefined);
+    assert.strictEqual(res.action.action, 'click');
+    assert.strictEqual(res.action.targetId, 'btn-search');
+  } finally {
+    if (prev === undefined) delete process.env.KEVIN_HEAD;
+    else process.env.KEVIN_HEAD = prev;
     _resetHeadSessionsForTest();
   }
-);
-
-test('NanoClient head-off (enabled:false) is the heuristic decision, with no head telemetry', async () => {
-  // Head-off must be bit-identical to the pre-ship behaviour: the head is
-  // never attempted (telemetry.head stays undefined — distinct from a
-  // failed head attempt, which stamps head.used=false), and with the
-  // pipeline unavailable the decision is exactly the heuristic one.
-  _resetHeadSessionsForTest();
-  const failingTransport = {
-    infer: async () => {
-      throw new Error('transport down');
-    }
-  };
-  const client = new NanoClient({
-    transport: failingTransport as any,
-    head: { enabled: false }
-  });
-  const res = await client.planDecisionAsync(
-    'Click the Search button',
-    { url: 'https://example.com', title: 'Example Page' },
-    clickSearchState.elements as any
-  );
-  assert.strictEqual(res.telemetry.head, undefined);
-  assert.strictEqual(res.telemetry.fallback, 'heuristic-only');
-  assert.strictEqual(res.telemetry.llmFallbackAvailable, false);
-  const heuristic = browserDecision({ state: clickSearchState });
-  assert.deepStrictEqual(res.action, heuristic.action);
-  _resetHeadSessionsForTest();
 });
 
 test('KEVIN_HEAD=0 disables the head even when explicitly enabled (never attempted)', async () => {

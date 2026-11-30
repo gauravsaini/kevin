@@ -174,21 +174,24 @@ function buildDecisionPrompt(
 }
 
 /**
- * Head enablement (SHIP default: ON). Precedence, highest first:
+ * Head enablement (SHIP default: ON, scoped to bge-small). Precedence, highest first:
  *   1. KEVIN_HEAD=1 forces the head on; KEVIN_HEAD=0 (or 'false') forces
  *      it off. The env override wins over options either way.
  *   2. An explicit options.head.enabled (true/false) decides.
- *   3. Otherwise the head is ON — except on the remote-transport path:
- *      head inference embeds locally (getSession), and a transport client
- *      must never touch the local generator (the remote-infer tests pin
- *      this), so transport clients stay head-off unless explicitly
- *      enabled above.
- * Scope note: the head is validated only on the bge-small encoder
- * (Gate v3). On any other encoder a wrong-shape embedding fails closed:
- * runHeadInference throws, planDecisionAsync records head.used=false,
- * and the decision falls through to the honest heuristic-only fallback.
+ *   3. Otherwise the head is ON only for Xenova/bge-small-en-v1.5 with
+ *      no remote transport — the one encoder the head was trained and
+ *      gated on (Gate v3). Every other model stays head-off by default.
+ * Scope note: default-ON is deliberately NOT "any 384-dim encoder".
+ * Xenova/all-MiniLM-L6-v2 also emits 384-dim vectors, so it would pass
+ * the head's shape check and silently feed foreign-space embeddings
+ * into bge-small-trained head_v2 weights. MiniLM (and bare
+ * new NanoClient(), whose default model is receptron/laya-onnx) stay
+ * head-off unless explicitly opted in (step 1 or 2 above) for an
+ * experiment. A remote-transport client must never touch the local
+ * generator (the remote-infer tests pin this), so transport clients
+ * stay head-off unless explicitly enabled above.
  */
-function isHeadEnabled(head?: HeadOptions, transport?: InferenceTransport): boolean {
+function isHeadEnabled(head?: HeadOptions, transport?: InferenceTransport, modelId?: string): boolean {
   try {
     const env = (process as any)?.env?.KEVIN_HEAD;
     if (env === '1') return true;
@@ -198,7 +201,7 @@ function isHeadEnabled(head?: HeadOptions, transport?: InferenceTransport): bool
   }
   if (head?.enabled === true) return true;
   if (head?.enabled === false) return false;
-  return transport == null;
+  return transport == null && modelId === 'Xenova/bge-small-en-v1.5';
 }
 
 /**
@@ -382,8 +385,10 @@ export class NanoClient {
    * candidates (embedding cache + ONE batched pipeline call for misses),
    * build the 16-dim features, run the head graph, and return id-joined
    * head logits. Throws on any head failure (load error, inference error,
-   * no candidates) — the caller falls back to pure heuristics and records
-   * the failure in telemetry. Never returns partial head fields.
+   * no candidates) — the caller falls through to the pipeline → runner →
+   * heuristic chain and records the failure in telemetry (head.used=false
+   * with the cause). Pure heuristics run only if the pipeline fails too.
+   * Never returns partial head fields.
    */
   async runHeadInference(
     userCommand: string,
@@ -500,7 +505,7 @@ export class NanoClient {
     questions: Record<string, any> | null = null
   ): Promise<DecisionModelOutput> {
     // Head path FIRST when enabled (ship default: ON). Any head error falls through
-    // to the existing decisionRunner → pipeline → heuristic chain below,
+    // to the existing pipeline → decisionRunner → heuristic chain below,
     // with the failure recorded in telemetry (head.used=false).
     let headError: { cause: string; latencyMs: number } | null = null;
     const headAlpha = resolveHeadAlpha(this.headOptions);
@@ -514,7 +519,7 @@ export class NanoClient {
         }
       };
     };
-    if (isHeadEnabled(this.headOptions, this.transport)) {
+    if (isHeadEnabled(this.headOptions, this.transport, this.modelId)) {
       const headStart = Date.now();
       try {
         const modelOutput = await this.runHeadInference(userCommand, pageContext, candidates);

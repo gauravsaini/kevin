@@ -197,8 +197,17 @@ export function parseModelRef(
   const env = getModelEnvDefaults();
   // "Explicit" tracks whether the revision/dtype came from the caller,
   // the defaults, or the env — any of those beats a registry pin.
+  // 'auto' is NOT explicit (P1-1): it means "no preference", so a bare
+  // 'auto' in defaults, env, '#auto', or { dtype: 'auto' } must never
+  // defeat the gate-pinned q8 for bge-small — otherwise the daemon INFER
+  // path silently downloads remote fp32 weights when the local bundle
+  // is q8-only. Only a concrete dtype (fp32, q8, q4) counts as explicit.
+  const isAutoDtype = (v: unknown): boolean =>
+    typeof v === 'string' && v.trim().toLowerCase() === 'auto';
   let revisionExplicit = defaults.revision !== undefined || env.revision !== undefined;
-  let dtypeExplicit = defaults.dtype !== undefined || env.dtype !== undefined;
+  let dtypeExplicit =
+    (defaults.dtype !== undefined && !isAutoDtype(defaults.dtype)) ||
+    (env.dtype !== undefined && !isAutoDtype(env.dtype));
   const base: KevinModelConfig = {
     id: '',
     revision: defaults.revision ?? env.revision ?? 'main',
@@ -225,7 +234,7 @@ export function parseModelRef(
       const dt = rest.slice(hashIdx + 1).trim();
       if (dt) {
         base.dtype = dt as KevinModelDtype;
-        dtypeExplicit = true;
+        dtypeExplicit = !isAutoDtype(dt);
       }
       rest = rest.slice(0, hashIdx);
     }
@@ -250,7 +259,7 @@ export function parseModelRef(
     if (ref.task) base.task = ref.task;
     if (ref.dtype) {
       base.dtype = ref.dtype;
-      dtypeExplicit = true;
+      dtypeExplicit = !isAutoDtype(ref.dtype);
     }
     if (ref.device) base.device = ref.device;
     if (ref.localBundle) base.localBundle = ref.localBundle;
@@ -394,11 +403,14 @@ export async function resolveDeviceOrder(device: KevinModelDevice | string | und
  * (EmbeddingGemma2 pin; fp16 weights are not shipped or tested for any
  * decision model): 'auto' never tries it, and an explicit 'fp16' from
  * the caller falls back to ['fp32'] — fp16 must never run, explicitly
- * requested or not. Other explicit dtypes pass through unchanged.
+ * requested or not. The same ban covers the fp16-derived transformers.js
+ * dtypes ('float16', 'q4f16', 'q2f16', 'q1f16'). Input is trimmed, so
+ * ' fp16 ' cannot slip through as an unrecognised literal.
+ * Other explicit dtypes pass through unchanged.
  */
 export function resolveDtypeCandidates(dtype: KevinModelDtype | string | undefined): string[] {
-  const d = (dtype || 'auto').toLowerCase();
-  if (d === 'fp16') return ['fp32'];
+  const d = (dtype || 'auto').trim().toLowerCase();
+  if (d === 'fp16' || d === 'float16' || d === 'q4f16' || d === 'q2f16' || d === 'q1f16') return ['fp32'];
   if (d !== 'auto') return [d];
   return isBrowser() ? ['q4', 'q8', 'fp32'] : ['fp32', 'q8', 'q4'];
 }
@@ -508,8 +520,20 @@ export async function loadModel({
     }
   }
 
-  const cacheKeyPrefix = `${resolved.id}@${resolved.revision || 'main'}`;
-  if (_pipeline && _pipelineKey && _pipelineKey.startsWith(cacheKeyPrefix)) return _pipeline;
+  // The singleton cache key includes task, dtype, and device (P2-1):
+  // a pipeline cached for one (task, dtype, device) must never be
+  // served to a caller that asked for a different one. The exact
+  // combination that will load is not known yet, so the check accepts
+  // any key in this call's candidate cross-product — a caller that
+  // pinned q8 has only q8 in its candidate list, so a cached fp32
+  // pipeline is a miss and reloads instead of poisoning the caller.
+  const candidateKeys = new Set<string>();
+  for (const dev of devices) {
+    for (const t of tasks) {
+      for (const dt of dtypes) candidateKeys.add(pipelineCacheKey(resolved, t, dt, dev));
+    }
+  }
+  if (_pipeline && _pipelineKey && candidateKeys.has(_pipelineKey)) return _pipeline;
   if (_loading) return _loading;
 
   _loading = (async () => {

@@ -57,7 +57,7 @@ export interface InferErrorResponse {
 
 export type InferCommandResponse = InferSuccessResponse | InferErrorResponse;
 
-// Daemon-owned lazy pipeline sessions (Map keyed by resolved model id)
+// Daemon-owned lazy pipeline sessions (Map keyed by model id + task + dtype + device)
 export const inferSessions = new Map<string, any>();
 
 let _loadModel: typeof loadModel = loadModel;
@@ -133,15 +133,22 @@ export async function handleInferCommand(msg: any): Promise<InferCommandResponse
       }
     }
 
-    // Resolve model config with Node-safe defaults (device:'auto', dtype:'auto')
+    // Resolve model config with Node-safe defaults (device:'auto').
+    // NOTE (P1-1): no dtype:'auto' default here. 'auto' is non-explicit
+    // for the registry pin, and passing it explicitly used to defeat the
+    // bge-small q8 pin, so daemon INFER calls for bge-small silently
+    // downloaded remote fp32 weights. With dtype left unset, the pin
+    // applies whenever no concrete dtype was requested.
     const config: KevinModelConfig = parseModelRef(model ?? DEFAULT_DECISION_MODEL, {
       device: 'auto',
-      dtype: 'auto',
       task
     });
 
     const modelId = config.id;
-    let pipe = inferSessions.get(modelId);
+    // Session key includes task, dtype, and device (P2-1): the same
+    // model id at a different dtype/device is a different session.
+    const sessionKey = `${modelId}|${config.task || ''}|${config.dtype || ''}|${config.device || ''}`;
+    let pipe = inferSessions.get(sessionKey);
 
     if (!pipe) {
       pipe = await _loadModel({
@@ -150,7 +157,7 @@ export async function handleInferCommand(msg: any): Promise<InferCommandResponse
         device: config.device || 'auto',
         dtype: config.dtype || 'auto'
       });
-      inferSessions.set(modelId, pipe);
+      inferSessions.set(sessionKey, pipe);
     }
 
     const resolvedDevice = pipe?.__kevinDevice || config.device || 'auto';

@@ -204,15 +204,40 @@ export const HEAD_V2_Q8_SHA256 =
 // is identity-checked the same way.
 
 /**
+ * POSIX path normalisation (local equivalent of path.posix.normalize).
+ * Kept dependency-free on purpose: this module is pure and browser-safe,
+ * so it must not take a static `node:path` import. Collapses `//`, `.`
+ * segments, and resolvable `..` segments. Used by expectedHeadSha256 so
+ * a non-normalised path cannot dodge the SHA check or false-match.
+ */
+function normalizePosixPath(p: string): string {
+  const isAbsolute = p.startsWith('/');
+  const out: string[] = [];
+  for (const seg of p.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else if (!isAbsolute) out.push('..');
+      continue;
+    }
+    out.push(seg);
+  }
+  return (isAbsolute ? '/' : '') + out.join('/');
+}
+
+/**
  * Expected SHA-256 for a known shipped head_v2 file, or null for any other
  * path. A caller-supplied path (e.g. a test fixture or an experiment) is
- * the caller's responsibility and is not asserted. Matching is by suffix
- * so the same check covers the cwd-relative default and absolute paths.
+ * the caller's responsibility and is not asserted. Matching is exact or
+ * by `/`-bounded suffix, so the same check covers the cwd-relative
+ * default and absolute paths — while `xmodels/...` (no `/` boundary)
+ * and unnormalised `models//...` / `models/./...` paths cannot
+ * false-match or dodge the check.
  */
 export function expectedHeadSha256(modelPath: string): string | null {
-  const p = modelPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (p.endsWith(HEAD_V2_FP32_PATH)) return HEAD_V2_FP32_SHA256;
-  if (p.endsWith(HEAD_V2_Q8_PATH)) return HEAD_V2_Q8_SHA256;
+  const p = normalizePosixPath(modelPath.replace(/\\/g, '/'));
+  if (p === HEAD_V2_FP32_PATH || p.endsWith(`/${HEAD_V2_FP32_PATH}`)) return HEAD_V2_FP32_SHA256;
+  if (p === HEAD_V2_Q8_PATH || p.endsWith(`/${HEAD_V2_Q8_PATH}`)) return HEAD_V2_Q8_SHA256;
   return null;
 }
 
@@ -251,7 +276,8 @@ export interface LoadHeadSessionOptions {
  * dependencies into its own node_modules), so the head always runs on the
  * exact ORT build the embedder pipeline uses (OQ-6) with no new
  * dependency. Node-only: in environments without node:module resolution
- * this rejects, and the caller falls back to pure heuristics.
+ * this rejects, and the caller falls through to the pipeline → runner →
+ * heuristic chain (pure heuristics only if the pipeline fails too).
  */
 async function loadOrtRuntime(): Promise<any> {
   const { createRequire } = await import('node:module');
@@ -337,7 +363,8 @@ const headSessions = new Map<string, Promise<HeadSession>>();
  * retrying the load on every decision). A known shipped head_v2 path is
  * SHA-256-verified before the session is created (see
  * expectedHeadSha256); a mismatch rejects here. The caller (nano-client)
- * treats any rejection as a head error and falls back to pure heuristics.
+ * treats any rejection as a head error and falls through to the
+ * pipeline → runner → heuristic chain.
  */
 export function loadHeadSession(modelPath: string, options: LoadHeadSessionOptions = {}): Promise<HeadSession> {
   const device = options.device && options.device !== 'auto' ? options.device : 'cpu';
@@ -348,22 +375,29 @@ export function loadHeadSession(modelPath: string, options: LoadHeadSessionOptio
     // Ship-weights identity check: a known head_v2 path must hash to its
     // pinned SHA before the runtime touches it. A mismatch (wrong weights
     // under the shipped name, e.g. the Phase 1 head copied into the v2
-    // path) throws here, and the caller falls back to honest heuristics.
-    // The check runs before the ORT session is created, so a bad file
-    // fails fast with the SHA as the cause.
+    // path) throws here, and the caller falls through to the pipeline →
+    // runner → heuristic chain (pure heuristics only if the pipeline
+    // fails too). The check runs before the ORT session is created, so a
+    // bad file fails fast with the SHA as the cause.
+    // The already-hashed bytes are passed straight to ORT below: the
+    // file is read exactly once (no double-read / TOCTOU between the
+    // hash and the load).
+    let modelBytes: Uint8Array | null = null;
     const expectedSha = expectedHeadSha256(modelPath);
     if (expectedSha !== null) {
       const { createHash } = await import('node:crypto');
       const fs = await import('node:fs');
-      const actualSha = createHash('sha256').update(fs.readFileSync(modelPath)).digest('hex');
+      const bytes = fs.readFileSync(modelPath);
+      const actualSha = createHash('sha256').update(bytes).digest('hex');
       if (actualSha !== expectedSha) {
         throw new Error(
           `shipped head ONNX SHA mismatch: ${modelPath} hashes to ${actualSha}, expected ${expectedSha} — refusing to load (wrong head weights would silently change decisions)`
         );
       }
+      modelBytes = bytes;
     }
     const ort = await loadOrtRuntime();
-    const session = await ort.InferenceSession.create(modelPath, { executionProviders: [device] });
+    const session = await ort.InferenceSession.create(modelBytes ?? modelPath, { executionProviders: [device] });
     return new OrtHeadSession(modelPath, session, ort.Tensor);
   })();
   headSessions.set(key, pending);
