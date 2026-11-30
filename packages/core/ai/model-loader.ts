@@ -26,6 +26,18 @@ export interface DecisionModelSpec {
   pipelineTag: string;
   localBundle?: string;
   onnxFile?: string;
+  /**
+   * Gate-pinned revision for this model. Applied by parseModelRef only
+   * when the caller, defaults, and env did not specify a revision —
+   * an explicit revision always wins over the pin.
+   */
+  revision?: string;
+  /**
+   * Gate-pinned dtype for this model. Applied by parseModelRef only when
+   * the caller, defaults, and env did not specify a dtype — an explicit
+   * dtype always wins over the pin.
+   */
+  dtype?: string;
 }
 
 export const SUPPORTED_DECISION_MODELS: Record<string, DecisionModelSpec> = {
@@ -65,6 +77,35 @@ export const SUPPORTED_DECISION_MODELS: Record<string, DecisionModelSpec> = {
     contract: '/v1/systemone',
     pipelineTag: 'text-classification',
     localBundle: 'models/jaredpalmer_kev-0.6b_onnx'
+  },
+  // Phase 1 decision-head embedder (pinned q8 bundle). localBundle is
+  // 'models' (NOT 'models/bge-small-en-v1.5'): the bundle lives at
+  // models/Xenova/bge-small-en-v1.5/, resolved under the models dir.
+  // Gate v3 SHIP pin (30 Nov 2026): the sealed-gate encoder revision and
+  // dtype. The local bundle ships only model_quantized.onnx (q8), so
+  // resolving dtype 'auto' would try fp32 first and miss the local
+  // bundle; the pin makes a bare 'Xenova/bge-small-en-v1.5' resolve to
+  // exactly the gate-verified configuration.
+  'bge-small-en-v1.5': {
+    id: 'Xenova/bge-small-en-v1.5',
+    name: 'bge-small-en-v1.5',
+    family: 'bge',
+    baseModel: 'BAAI/bge-small-en-v1.5',
+    contract: 'feature-extraction',
+    pipelineTag: 'feature-extraction',
+    localBundle: 'models',
+    revision: 'ea104dacec62c0de699686887e3f920caeb4f3e3',
+    dtype: 'q8'
+  },
+  // Fallback embedder registry entry (D-L5-7): no localBundle — no local
+  // bundle exists, so loads fall back to the remote Hub copy.
+  'minilm-l6-v2': {
+    id: 'Xenova/all-MiniLM-L6-v2',
+    name: 'minilm-l6-v2',
+    family: 'minilm',
+    baseModel: 'sentence-transformers/all-MiniLM-L6-v2',
+    contract: 'feature-extraction',
+    pipelineTag: 'feature-extraction'
   }
 };
 
@@ -145,12 +186,28 @@ export function getModelEnvDefaults(): {
  * Parse "org/name:revision#dtype@device" shorthand (plus plain IDs).
  * Later segments win over earlier ones; explicit object fields win over
  * parsed segments; env/file config fills whatever is still unset.
+ * Registry pins (a spec's revision/dtype, e.g. the gate-verified
+ * bge-small revision + q8) apply LAST and only when nothing explicit
+ * was given anywhere — an explicit value always wins over a pin.
  */
 export function parseModelRef(
   ref: ModelRef,
   defaults: { revision?: string; task?: KevinModelTask; dtype?: KevinModelDtype | string; device?: KevinModelDevice | string; localBundle?: string; localModelPath?: string } = {}
 ): KevinModelConfig {
   const env = getModelEnvDefaults();
+  // "Explicit" tracks whether the revision/dtype came from the caller,
+  // the defaults, or the env — any of those beats a registry pin.
+  // 'auto' is NOT explicit (P1-1): it means "no preference", so a bare
+  // 'auto' in defaults, env, '#auto', or { dtype: 'auto' } must never
+  // defeat the gate-pinned q8 for bge-small — otherwise the daemon INFER
+  // path silently downloads remote fp32 weights when the local bundle
+  // is q8-only. Only a concrete dtype (fp32, q8, q4) counts as explicit.
+  const isAutoDtype = (v: unknown): boolean =>
+    typeof v === 'string' && v.trim().toLowerCase() === 'auto';
+  let revisionExplicit = defaults.revision !== undefined || env.revision !== undefined;
+  let dtypeExplicit =
+    (defaults.dtype !== undefined && !isAutoDtype(defaults.dtype)) ||
+    (env.dtype !== undefined && !isAutoDtype(env.dtype));
   const base: KevinModelConfig = {
     id: '',
     revision: defaults.revision ?? env.revision ?? 'main',
@@ -175,7 +232,10 @@ export function parseModelRef(
     const hashIdx = rest.lastIndexOf('#');
     if (hashIdx !== -1) {
       const dt = rest.slice(hashIdx + 1).trim();
-      if (dt) base.dtype = dt as KevinModelDtype;
+      if (dt) {
+        base.dtype = dt as KevinModelDtype;
+        dtypeExplicit = !isAutoDtype(dt);
+      }
       rest = rest.slice(0, hashIdx);
     }
     // :revision (only the part after the final / may carry :revision)
@@ -183,15 +243,24 @@ export function parseModelRef(
     const colonIdx = rest.indexOf(':', lastSlash === -1 ? 0 : lastSlash);
     if (colonIdx !== -1) {
       const rev = rest.slice(colonIdx + 1).trim();
-      if (rev) base.revision = rev;
+      if (rev) {
+        base.revision = rev;
+        revisionExplicit = true;
+      }
       rest = rest.slice(0, colonIdx);
     }
     base.id = rest || env.model || DEFAULT_DECISION_MODEL;
   } else if (ref && typeof ref === 'object') {
     base.id = (ref.id || env.model || DEFAULT_DECISION_MODEL).trim();
-    if (ref.revision) base.revision = ref.revision;
+    if (ref.revision) {
+      base.revision = ref.revision;
+      revisionExplicit = true;
+    }
     if (ref.task) base.task = ref.task;
-    if (ref.dtype) base.dtype = ref.dtype;
+    if (ref.dtype) {
+      base.dtype = ref.dtype;
+      dtypeExplicit = !isAutoDtype(ref.dtype);
+    }
     if (ref.device) base.device = ref.device;
     if (ref.localBundle) base.localBundle = ref.localBundle;
     if (ref.localModelPath) base.localModelPath = ref.localModelPath;
@@ -203,6 +272,15 @@ export function parseModelRef(
     // Allow bare registry keys ("laya-onnx") and short names.
     const spec = lookupDecisionModel(base.id || DEFAULT_DECISION_MODEL);
     if (spec) base.id = spec.id;
+  }
+  // Registry pins: a bare 'Xenova/bge-small-en-v1.5' resolves to exactly
+  // the gate-verified revision + dtype. Explicit values (above) win.
+  if (!revisionExplicit || !dtypeExplicit) {
+    const spec = lookupDecisionModel(base.id);
+    if (spec) {
+      if (!revisionExplicit && spec.revision) base.revision = spec.revision;
+      if (!dtypeExplicit && spec.dtype) base.dtype = spec.dtype;
+    }
   }
   return base;
 }
@@ -320,10 +398,21 @@ export async function resolveDeviceOrder(device: KevinModelDevice | string | und
   return ['wasm', 'cpu'];
 }
 
+/**
+ * Resolve ordered dtype candidates. fp16 is BANNED by the model pin
+ * (EmbeddingGemma2 pin; fp16 weights are not shipped or tested for any
+ * decision model): 'auto' never tries it, and an explicit 'fp16' from
+ * the caller falls back to ['fp32'] — fp16 must never run, explicitly
+ * requested or not. The same ban covers the fp16-derived transformers.js
+ * dtypes ('float16', 'q4f16', 'q2f16', 'q1f16'). Input is trimmed, so
+ * ' fp16 ' cannot slip through as an unrecognised literal.
+ * Other explicit dtypes pass through unchanged.
+ */
 export function resolveDtypeCandidates(dtype: KevinModelDtype | string | undefined): string[] {
-  const d = (dtype || 'auto').toLowerCase();
+  const d = (dtype || 'auto').trim().toLowerCase();
+  if (d === 'fp16' || d === 'float16' || d === 'q4f16' || d === 'q2f16' || d === 'q1f16') return ['fp32'];
   if (d !== 'auto') return [d];
-  return isBrowser() ? ['q4', 'q8', 'fp16', 'fp32'] : ['fp32', 'fp16', 'q8', 'q4'];
+  return isBrowser() ? ['q4', 'q8', 'fp32'] : ['fp32', 'q8', 'q4'];
 }
 
 function isOomError(err: any): boolean {
@@ -431,8 +520,20 @@ export async function loadModel({
     }
   }
 
-  const cacheKeyPrefix = `${resolved.id}@${resolved.revision || 'main'}`;
-  if (_pipeline && _pipelineKey && _pipelineKey.startsWith(cacheKeyPrefix)) return _pipeline;
+  // The singleton cache key includes task, dtype, and device (P2-1):
+  // a pipeline cached for one (task, dtype, device) must never be
+  // served to a caller that asked for a different one. The exact
+  // combination that will load is not known yet, so the check accepts
+  // any key in this call's candidate cross-product — a caller that
+  // pinned q8 has only q8 in its candidate list, so a cached fp32
+  // pipeline is a miss and reloads instead of poisoning the caller.
+  const candidateKeys = new Set<string>();
+  for (const dev of devices) {
+    for (const t of tasks) {
+      for (const dt of dtypes) candidateKeys.add(pipelineCacheKey(resolved, t, dt, dev));
+    }
+  }
+  if (_pipeline && _pipelineKey && candidateKeys.has(_pipelineKey)) return _pipeline;
   if (_loading) return _loading;
 
   _loading = (async () => {
@@ -450,7 +551,7 @@ export async function loadModel({
 
     const allowLocal = allowLocalModels ?? config?.allowLocalModels ?? env.allowLocalModels ?? true;
     tEnv.allowLocalModels = allowLocal;
-    tEnv.useBrowserCache = true;
+    tEnv.useBrowserCache = typeof caches !== 'undefined';
     const resolvedLocalPath = resolved.localModelPath || (allowLocal ? resolved.localBundle : undefined);
     if (resolvedLocalPath) tEnv.localModelPath = resolvedLocalPath;
 

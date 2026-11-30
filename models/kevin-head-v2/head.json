@@ -1,0 +1,33 @@
+{
+  "head": "head_v2",
+  "seed": 7,
+  "gate": "GATE-SPEC-V3 LOCKED 30 Nov 2026, verdict SHIP (RUN-REPORT-GATE-V3.md, reviewer-confirmed)",
+  "embedder_id": "Xenova/bge-small-en-v1.5",
+  "embedder_revision": "ea104dacec62c0de699686887e3f920caeb4f3e3",
+  "embedder_dtype": "q8",
+  "embedder_sha256": "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4",
+  "pooling": "mean",
+  "action_order": [
+    "navigate",
+    "press_key",
+    "click",
+    "hover",
+    "type",
+    "scroll",
+    "extract",
+    "back",
+    "done"
+  ],
+  "alpha": 0.7,
+  "fusion": "decoupled per-blend gates: blended top-1 >= 0.25, margin >= 0.03",
+  "feature_spec_version": 1,
+  "param_count": 72458,
+  "shipped": "fp32",
+  "shipped_note": "fp32 is the evaluated artifact (parity cosine 1.0000, 0 argmax flips on v2 val). q8 ships for size-constrained use only; it had 1 candidate argmax flip on v2 val and no gate covers it, so it is never the default.",
+  "onnx_sha256": {
+    "fp32": "28aa1e9261439d7db272a47c181f4df415d1ffcfbb00f7c74a0687ae989ed914",
+    "q8": "657dfa4809ac7977eed38d3a1cb97b722216319713f7554cc1bed8b6f15e20d7"
+  },
+  "default_path": "models/kevin-head-v2/head_v2_fp32.onnx",
+  "trap_note": "The Phase 1 head (models/kevin-head-v1/head_fp32.onnx, SHA 3111c547e7f68521c2da10bde1185ec06b86a6f56e5b3aa1d3a746b93906b180) is DIFFERENT weights in a same-size file. Shipped code never references it; loadHeadSession SHA-verifies the v2 path before use."
+}

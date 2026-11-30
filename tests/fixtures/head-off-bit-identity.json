@@ -1,0 +1,968 @@
+{
+  "browserCases": [
+    {
+      "name": "clickSearch",
+      "params": {
+        "state": {
+          "goal": "Click the Search button",
+          "url": "https://example.com",
+          "title": "Example Page",
+          "elements": [
+            {
+              "id": "btn-search",
+              "text": "Search",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "btn-cancel",
+              "text": "Cancel",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "link-home",
+              "text": "Home",
+              "tag": "a",
+              "role": "link"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "click",
+            "confidence": 0.942,
+            "probabilities": {
+              "navigate": 0.006,
+              "press_key": 0.006,
+              "click": 0.949,
+              "hover": 0.006,
+              "type": 0.006,
+              "scroll": 0.006,
+              "extract": 0.006,
+              "back": 0.006,
+              "done": 0.006
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "btn-search",
+            "confidence": 0.982,
+            "probabilities": {
+              "btn-search": 0.988,
+              "btn-cancel": 0.01,
+              "link-home": 0.002
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.9
+          }
+        },
+        "action": {
+          "action": "click",
+          "targetId": "btn-search",
+          "explanation": "Click btn-search (\"Search\")",
+          "targetText": "Search",
+          "targetTag": "button"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "typeSearchBox",
+      "params": {
+        "state": {
+          "goal": "Type hello in the search box and press enter",
+          "url": "https://example.com/search",
+          "title": "Search",
+          "elements": [
+            {
+              "id": "q",
+              "text": "",
+              "tag": "input",
+              "type": "search",
+              "role": "searchbox",
+              "placeholder": "Search",
+              "name": "q"
+            },
+            {
+              "id": "btn-go",
+              "text": "Go",
+              "tag": "button",
+              "role": "button",
+              "type": "submit"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "type",
+            "confidence": 0.992,
+            "probabilities": {
+              "navigate": 0.001,
+              "press_key": 0.001,
+              "click": 0.001,
+              "hover": 0.001,
+              "type": 0.993,
+              "scroll": 0.001,
+              "extract": 0.001,
+              "back": 0.001,
+              "done": 0.001
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "q",
+            "confidence": 0.721,
+            "probabilities": {
+              "q": 0.861,
+              "btn-go": 0.139
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.9
+          }
+        },
+        "action": {
+          "action": "type",
+          "targetId": "q",
+          "text": "hello",
+          "pressEnter": true,
+          "explanation": "Type \"hello\" into q",
+          "targetPlaceholder": "Search",
+          "targetName": "q",
+          "targetTag": "input"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "navigateWiki",
+      "params": {
+        "state": {
+          "goal": "go to wikipedia.org",
+          "url": "",
+          "title": "",
+          "elements": []
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "navigate",
+            "confidence": 1,
+            "probabilities": {
+              "navigate": 1,
+              "press_key": 0,
+              "click": 0,
+              "hover": 0,
+              "type": 0,
+              "scroll": 0,
+              "extract": 0,
+              "back": 0,
+              "done": 0
+            }
+          },
+          "targetElement": null,
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "navigate",
+          "url": "https://www.wikipedia.org",
+          "explanation": "Navigate to https://www.wikipedia.org"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "pressEnter",
+      "params": {
+        "state": {
+          "goal": "press enter",
+          "url": "https://example.com/form",
+          "title": "Form",
+          "elements": [
+            {
+              "id": "input-name",
+              "text": "",
+              "tag": "input",
+              "role": "textbox",
+              "type": "text"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "press_key",
+            "confidence": 1,
+            "probabilities": {
+              "navigate": 0,
+              "press_key": 1,
+              "click": 0,
+              "hover": 0,
+              "type": 0,
+              "scroll": 0,
+              "extract": 0,
+              "back": 0,
+              "done": 0
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "input-name",
+            "confidence": 1,
+            "probabilities": {
+              "input-name": 1
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "press_key",
+          "key": "Enter",
+          "targetId": "input-name",
+          "explanation": "Press key \"Enter\"",
+          "targetTag": "input"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "scrollNoElements",
+      "params": {
+        "state": {
+          "goal": "scroll down",
+          "url": "https://example.com/long",
+          "title": "Long",
+          "elements": []
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "scroll",
+            "confidence": 0.992,
+            "probabilities": {
+              "navigate": 0.001,
+              "press_key": 0.001,
+              "click": 0.001,
+              "hover": 0.001,
+              "type": 0.001,
+              "scroll": 0.993,
+              "extract": 0.001,
+              "back": 0.001,
+              "done": 0.001
+            }
+          },
+          "targetElement": null,
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "scroll",
+          "direction": "down",
+          "amount": 500,
+          "explanation": "Scroll down"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "extractContent",
+      "params": {
+        "state": {
+          "goal": "read the page summary",
+          "url": "https://example.com/article",
+          "title": "Article",
+          "elements": [
+            {
+              "id": "h1",
+              "text": "Headline",
+              "tag": "h1",
+              "role": "heading"
+            },
+            {
+              "id": "p1",
+              "text": "Body text here",
+              "tag": "p",
+              "role": "paragraph"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "extract",
+            "confidence": 0.942,
+            "probabilities": {
+              "navigate": 0.006,
+              "press_key": 0.006,
+              "click": 0.006,
+              "hover": 0.006,
+              "type": 0.006,
+              "scroll": 0.006,
+              "extract": 0.949,
+              "back": 0.006,
+              "done": 0.006
+            }
+          },
+          "targetElement": null,
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "extract",
+          "explanation": "Extract page content"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "manyElements",
+      "params": {
+        "state": {
+          "goal": "Click the checkout button",
+          "url": "https://shop.example.com/cart",
+          "title": "Cart",
+          "elements": [
+            {
+              "id": "el-0",
+              "text": "Item 0",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-1",
+              "text": "Item 1",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-2",
+              "text": "Item 2",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-3",
+              "text": "Item 3",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-4",
+              "text": "Item 4",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-5",
+              "text": "Item 5",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-6",
+              "text": "Item 6",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-7",
+              "text": "Item 7",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-8",
+              "text": "Item 8",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-9",
+              "text": "Item 9",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-10",
+              "text": "Item 10",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-11",
+              "text": "Item 11",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-12",
+              "text": "Item 12",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-13",
+              "text": "Item 13",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-14",
+              "text": "Item 14",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-15",
+              "text": "Item 15",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-16",
+              "text": "Item 16",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "btn-checkout",
+              "text": "Checkout",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-18",
+              "text": "Item 18",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-19",
+              "text": "Item 19",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-20",
+              "text": "Item 20",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-21",
+              "text": "Item 21",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "el-22",
+              "text": "Item 22",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-23",
+              "text": "Item 23",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "el-24",
+              "text": "Item 24",
+              "tag": "a",
+              "role": "link"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "click",
+            "confidence": 0.942,
+            "probabilities": {
+              "navigate": 0.006,
+              "press_key": 0.006,
+              "click": 0.949,
+              "hover": 0.006,
+              "type": 0.006,
+              "scroll": 0.006,
+              "extract": 0.006,
+              "back": 0.006,
+              "done": 0.006
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "btn-checkout",
+            "confidence": 0.993,
+            "probabilities": {
+              "btn-checkout": 0.994,
+              "el-1": 0.001,
+              "el-2": 0.001,
+              "el-4": 0.001,
+              "el-5": 0.001,
+              "el-7": 0.001,
+              "el-8": 0.001,
+              "el-10": 0.001,
+              "el-11": 0.001,
+              "el-13": 0.001
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "click",
+          "targetId": "btn-checkout",
+          "explanation": "Click btn-checkout (\"Checkout\")",
+          "targetText": "Checkout",
+          "targetTag": "button"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "emptyElementsClick",
+      "params": {
+        "state": {
+          "goal": "Click the login button",
+          "url": "https://example.com",
+          "title": "Home",
+          "elements": []
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "click",
+            "confidence": 0.942,
+            "probabilities": {
+              "navigate": 0.006,
+              "press_key": 0.006,
+              "click": 0.949,
+              "hover": 0.006,
+              "type": 0.006,
+              "scroll": 0.006,
+              "extract": 0.006,
+              "back": 0.006,
+              "done": 0.006
+            }
+          },
+          "targetElement": null,
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "click",
+          "targetId": null,
+          "explanation": "Click null (\"\")"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "hoverLink",
+      "params": {
+        "state": {
+          "goal": "hover over the menu link",
+          "url": "https://example.com",
+          "title": "Home",
+          "elements": [
+            {
+              "id": "nav-menu",
+              "text": "Menu",
+              "tag": "a",
+              "role": "link"
+            },
+            {
+              "id": "nav-about",
+              "text": "About",
+              "tag": "a",
+              "role": "link"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "hover",
+            "confidence": 1,
+            "probabilities": {
+              "navigate": 0,
+              "press_key": 0,
+              "click": 0,
+              "hover": 1,
+              "type": 0,
+              "scroll": 0,
+              "extract": 0,
+              "back": 0,
+              "done": 0
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "nav-menu",
+            "confidence": 0.977,
+            "probabilities": {
+              "nav-menu": 0.988,
+              "nav-about": 0.012
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "hover",
+          "targetId": "nav-menu",
+          "explanation": "Hover over nav-menu (\"Menu\")",
+          "targetText": "Menu",
+          "targetTag": "a"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "legacyFusion",
+      "params": {
+        "state": {
+          "goal": "Click the Search button",
+          "url": "https://example.com",
+          "title": "Example Page",
+          "elements": [
+            {
+              "id": "btn-search",
+              "text": "Search",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "btn-cancel",
+              "text": "Cancel",
+              "tag": "button",
+              "role": "button"
+            },
+            {
+              "id": "link-home",
+              "text": "Home",
+              "tag": "a",
+              "role": "link"
+            }
+          ]
+        },
+        "modelOutput": {
+          "task": "feature-extraction",
+          "candidateScores": [
+            0.9,
+            0.1,
+            0.2
+          ]
+        }
+      },
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "click",
+            "confidence": 0.942,
+            "probabilities": {
+              "navigate": 0.006,
+              "press_key": 0.006,
+              "click": 0.949,
+              "hover": 0.006,
+              "type": 0.006,
+              "scroll": 0.006,
+              "extract": 0.006,
+              "back": 0.006,
+              "done": 0.006
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "btn-search",
+            "confidence": 1,
+            "probabilities": {
+              "btn-search": 1,
+              "btn-cancel": 0,
+              "link-home": 0
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.9
+          }
+        },
+        "action": {
+          "action": "click",
+          "targetId": "btn-search",
+          "explanation": "Click btn-search (\"Search\")",
+          "targetText": "Search",
+          "targetTag": "button"
+        },
+        "telemetry": {
+          "model": "onnx-community/LFM2.5-350M-ONNX",
+          "family": "rlcd-decision",
+          "mode": "decision",
+          "contract": "constrained-likelihood",
+          "forwardCalls": 2,
+          "schemaGuaranteed": true,
+          "task": "feature-extraction",
+          "weightsFused": true
+        }
+      }
+    }
+  ],
+  "planCases": [
+    {
+      "name": "planClickSearch",
+      "args": [
+        "Click the Search button",
+        {
+          "url": "https://example.com",
+          "title": "Example Page"
+        },
+        [
+          {
+            "id": "btn-search",
+            "text": "Search",
+            "tag": "button",
+            "role": "button"
+          },
+          {
+            "id": "btn-cancel",
+            "text": "Cancel",
+            "tag": "button",
+            "role": "button"
+          },
+          {
+            "id": "link-home",
+            "text": "Home",
+            "tag": "a",
+            "role": "link"
+          }
+        ]
+      ],
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "click",
+            "confidence": 0.942,
+            "probabilities": {
+              "navigate": 0.006,
+              "press_key": 0.006,
+              "click": 0.949,
+              "hover": 0.006,
+              "type": 0.006,
+              "scroll": 0.006,
+              "extract": 0.006,
+              "back": 0.006,
+              "done": 0.006
+            }
+          },
+          "targetElement": {
+            "type": "choice",
+            "choice": "btn-search",
+            "confidence": 0.982,
+            "probabilities": {
+              "btn-search": 0.988,
+              "btn-cancel": 0.01,
+              "link-home": 0.002
+            }
+          },
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.9
+          }
+        },
+        "action": {
+          "action": "click",
+          "targetId": "btn-search",
+          "explanation": "Click btn-search (\"Search\")",
+          "targetText": "Search",
+          "targetTag": "button"
+        },
+        "telemetry": {
+          "model": "receptron/laya-onnx",
+          "family": "laya",
+          "mode": "decision",
+          "contract": "/v1/systemone",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    },
+    {
+      "name": "planNavigate",
+      "args": [
+        "go to wikipedia.org",
+        {
+          "url": "",
+          "title": ""
+        },
+        []
+      ],
+      "expected": {
+        "answers": {
+          "actionType": {
+            "type": "choice",
+            "choice": "navigate",
+            "confidence": 1,
+            "probabilities": {
+              "navigate": 1,
+              "press_key": 0,
+              "click": 0,
+              "hover": 0,
+              "type": 0,
+              "scroll": 0,
+              "extract": 0,
+              "back": 0,
+              "done": 0
+            }
+          },
+          "targetElement": null,
+          "searchIntent": {
+            "type": "noul",
+            "noul": 0.1
+          }
+        },
+        "action": {
+          "action": "navigate",
+          "url": "https://www.wikipedia.org",
+          "explanation": "Navigate to https://www.wikipedia.org"
+        },
+        "telemetry": {
+          "model": "receptron/laya-onnx",
+          "family": "laya",
+          "mode": "decision",
+          "contract": "/v1/systemone",
+          "forwardCalls": 1,
+          "schemaGuaranteed": true,
+          "task": "text-classification",
+          "weightsFused": false
+        }
+      }
+    }
+  ]
+}

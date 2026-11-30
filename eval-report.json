@@ -1,0 +1,204 @@
+{
+  "eval_report_version": 1,
+  "gate_run": {
+    "runs": 1,
+    "reseal": false,
+    "argv": [
+      "--split",
+      "test"
+    ]
+  },
+  "test": {
+    "sha256": "320a278ae857e4602bc065e56c9dea4b74ca90ce9ad59b5f7173c95b4bf9d7b2",
+    "n": 160,
+    "n_target_bearing": 120
+  },
+  "splits_sha256": "e2797b88990f4f98cda698e097665482ee3309ffe1c6de6440c48038d0d24049",
+  "dataset_sha256": "2a406f30e7bd4e2791a0adc592d409611f2dcce211d7908e1870679eafb9e5cd",
+  "metrics": {
+    "heuristic": {
+      "cand_top1": 0.5,
+      "cand_top3": 0.6083333333333333,
+      "action_acc": 0.4875
+    },
+    "cosine_only": {
+      "cand_top1": 0.825,
+      "cand_top3": 0.9833333333333333,
+      "action_acc": 0.4875
+    },
+    "head_only": {
+      "cand_top1": 0.7416666666666667,
+      "cand_top3": 0.9333333333333333,
+      "action_acc": 0.4125
+    },
+    "head_blend": {
+      "cand_top1": 0.775,
+      "cand_top3": 0.9333333333333333,
+      "action_acc": 0.6375
+    }
+  },
+  "mcnemar": {
+    "b": 37,
+    "c": 4,
+    "p": 5.1291863201186504e-8,
+    "method": "exact-binomial-one-sided"
+  },
+  "action_recall_drops": {
+    "back": 0.25,
+    "click": -0.42857142857142855,
+    "done": 0.25,
+    "extract": 0,
+    "hover": 0.04999999999999999,
+    "navigate": 0,
+    "press_key": -0.050000000000000044,
+    "scroll": 0,
+    "type": -0.08333333333333331
+  },
+  "latency": {
+    "device": "cpu",
+    "dtype": "q8",
+    "warm_miss": {
+      "n": 160,
+      "p50": 28,
+      "p95": 38
+    },
+    "warm_hit": {
+      "n": 160,
+      "p50": 0,
+      "p95": 1
+    },
+    "cold_start": {
+      "n": 5,
+      "median": 792.6
+    },
+    "by_band": {
+      "short": {
+        "n": 160,
+        "p50": 28,
+        "p95": 38,
+        "definition": "every text (goal + all candidate texts) <=60 chars, test-row warm-miss decisions"
+      },
+      "long": {
+        "n": 20,
+        "p50": 71,
+        "p95": 76,
+        "definition": "any text >60 chars: 0 test-row + 20 synthetic long-text decisions (goal 153 chars, 20 candidate texts ~156 chars)"
+      }
+    },
+    "legacy_two_call": {
+      "n": 160,
+      "p50": 22.124919000001682,
+      "p95": 34.5248389999997
+    }
+  },
+  "size": {
+    "embedder_q8_bytes": 34014426,
+    "head_bytes": 294278,
+    "tokenizer_bytes": 711396,
+    "total_bytes": 35020100
+  },
+  "fallback": {
+    "rate": 0.13125,
+    "by_cause": {
+      "head-blend below confidence threshold": 21
+    }
+  },
+  "calibration": {
+    "dev_candidate_ece": 0.13273076923076918,
+    "dev_action_ece": 0.23614999999999997,
+    "bins": 10,
+    "n_dev": 120,
+    "n_candidate_pairs": 78,
+    "n_action_pairs": 120,
+    "note": "ECE on dev only; temperatures folded into the graph; nothing fit on test"
+  },
+  "error_analysis": {
+    "candidate_errors": 27,
+    "candidate_errors_with_cosine": 22,
+    "cosine_ge_080_share": 0.3181818181818182,
+    "no_target_errors": 5,
+    "top_action_confusions": [
+      {
+        "gold": "type",
+        "pred": "click",
+        "count": 16
+      },
+      {
+        "gold": "hover",
+        "pred": "click",
+        "count": 15
+      },
+      {
+        "gold": "extract",
+        "pred": "click",
+        "count": 8
+      },
+      {
+        "gold": "click",
+        "pred": "navigate",
+        "count": 5
+      },
+      {
+        "gold": "extract",
+        "pred": "navigate",
+        "count": 4
+      }
+    ],
+    "top_candidate_confusions": [
+      {
+        "gold": "cd-1",
+        "pred": "cd-10",
+        "count": 3,
+        "cosine": 0.5218919891619385
+      },
+      {
+        "gold": "cd-9",
+        "pred": "cd-10",
+        "count": 2,
+        "cosine": 0.8124069744250062
+      },
+      {
+        "gold": "cd-8",
+        "pred": "cd-11",
+        "count": 1,
+        "cosine": 0.5122761114849925
+      },
+      {
+        "gold": "cd-10",
+        "pred": "cd-4",
+        "count": 1,
+        "cosine": 0.8473642553558883
+      },
+      {
+        "gold": "cd-10",
+        "pred": "cd-12",
+        "count": 1,
+        "cosine": 0.733649851583376
+      }
+    ]
+  },
+  "determinism": {
+    "fixtures": 25,
+    "runs": 3,
+    "identical": true,
+    "cache_states": [
+      "cold",
+      "warm"
+    ]
+  },
+  "head": {
+    "shipped": "fp32",
+    "seed": 42,
+    "alpha": 0.7
+  },
+  "embedder": {
+    "id": "Xenova/bge-small-en-v1.5",
+    "revision": "ea104dacec62c0de699686887e3f920caeb4f3e3",
+    "sha256": "6c9c6101a956d62dfb5e7190c538226c0c5bb9cb27b651234b6df063ee7dbfe4"
+  },
+  "verify": {
+    "pnpm_verify_exit": 0,
+    "tests_pass": 230,
+    "tests_fail": 0
+  }
+}

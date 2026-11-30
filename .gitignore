@@ -7,3 +7,23 @@ dist/
 .agents/
 skills-lock.json
 .unlazy/
+# Kevin head (Phase 1): never commit weights. Embedder bundle + head
+# artifacts are local, reproducible via scripts/download_embedder.mjs and
+# scripts/train_decision_head.py. Manifests/SHAs live in eval reports.
+models/**/*.onnx
+models/**/model.safetensors
+models/**/model_quantized.onnx
+models/Xenova/
+models/kevin-head-v1/
+# Gate v3 ship bundle (kevin-head-v1): intentionally tracked for offline reproducibility.
+# Pinned bge-small encoder + head_v2 weights; verified SHAs in RUN-REPORT-GATE-V3.md (G4).
+# Largest file 34,014,426 B (32.44 MiB) — under GitHub's 50 MB warning and 100 MB hard limit.
+# Parent dir must be un-ignored first: git cannot re-include files
+# under an excluded directory (see gitignore(5)).
+!models/Xenova/
+!models/Xenova/bge-small-en-v1.5/
+!models/Xenova/bge-small-en-v1.5/**
+!models/kevin-head-v2/head_v2_fp32.onnx
+!models/kevin-head-v2/head_v2_q8.onnx
+# Derived training embeddings (reproducible via scripts/prepare_head_data.mjs)
+data/embeddings/
