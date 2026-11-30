@@ -76,8 +76,23 @@ test("resolveDtypeCandidates('auto') never tries fp16 (banned dtype)", () => {
   assert.deepStrictEqual(node, ['fp32', 'q8', 'q4']);
   assert.deepStrictEqual(resolveDtypeCandidates(undefined), ['fp32', 'q8', 'q4']);
   assert.deepStrictEqual(resolveDtypeCandidates('q4'), ['q4']);
-  // An explicit fp16 stays the caller's explicit choice; only auto is gated.
-  assert.deepStrictEqual(resolveDtypeCandidates('fp16'), ['fp16']);
+  // An explicit fp16 falls back to fp32 (banned dtype) — it never runs.
+  assert.deepStrictEqual(resolveDtypeCandidates('fp16'), ['fp32']);
+});
+
+test("resolveDtypeCandidates('fp16') falls back to fp32, other explicit dtypes pass through", () => {
+  // Explicit fp16 must never run: case-insensitive, always fp32.
+  assert.deepStrictEqual(resolveDtypeCandidates('fp16'), ['fp32']);
+  assert.deepStrictEqual(resolveDtypeCandidates('FP16'), ['fp32']);
+  assert.deepStrictEqual(resolveDtypeCandidates('Fp16'), ['fp32']);
+  // No 'fp16' anywhere in any resolved list.
+  for (const d of ['auto', undefined, 'fp16', 'FP16', 'fp32', 'q8', 'q4']) {
+    assert.ok(!resolveDtypeCandidates(d).includes('fp16'), `fp16 leaked for ${String(d)}`);
+  }
+  // Other explicit dtypes are untouched.
+  assert.deepStrictEqual(resolveDtypeCandidates('fp32'), ['fp32']);
+  assert.deepStrictEqual(resolveDtypeCandidates('q8'), ['q8']);
+  assert.deepStrictEqual(resolveDtypeCandidates('q4'), ['q4']);
 });
 
 test("resolveDtypeCandidates('auto') never tries fp16 in the browser order", () => {

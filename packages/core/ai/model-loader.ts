@@ -343,14 +343,15 @@ export async function resolveDeviceOrder(device: KevinModelDevice | string | und
 }
 
 /**
- * Resolve ordered dtype candidates. 'auto' NEVER tries fp16: fp16 is
- * banned by the model pin (EmbeddingGemma2 pin; fp16 weights are not
- * shipped or tested for any decision model) — an explicit 'fp16' from
- * the caller still resolves to ['fp16'] (the caller's explicit choice),
- * but auto-resolution must not silently land on it.
+ * Resolve ordered dtype candidates. fp16 is BANNED by the model pin
+ * (EmbeddingGemma2 pin; fp16 weights are not shipped or tested for any
+ * decision model): 'auto' never tries it, and an explicit 'fp16' from
+ * the caller falls back to ['fp32'] — fp16 must never run, explicitly
+ * requested or not. Other explicit dtypes pass through unchanged.
  */
 export function resolveDtypeCandidates(dtype: KevinModelDtype | string | undefined): string[] {
   const d = (dtype || 'auto').toLowerCase();
+  if (d === 'fp16') return ['fp32'];
   if (d !== 'auto') return [d];
   return isBrowser() ? ['q4', 'q8', 'fp32'] : ['fp32', 'q8', 'q4'];
 }
