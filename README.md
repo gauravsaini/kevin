@@ -116,7 +116,7 @@ Paste this into your terminal to clone, verify, and run Kevin immediately:
 # 1. Clone & install
 git clone https://github.com/gauravsaini/kevin.git && cd kevin && yarn install
 
-# 2. Run all test suites (202 tests passing via pnpm verify, 0 cloud tokens needed)
+# 2. Run all test suites (256 tests passing via pnpm verify, 0 cloud tokens needed)
 yarn test
 
 # 3. Run typecheck & build
@@ -406,6 +406,16 @@ Every box in the core engine is an independent pure unit verified by `tests/pure
 | **Inference** | **Inference Service** | `(task, input, labels?, model?)` | `{ success, task, output, model, device, dtype }` | [`packages/daemon/infer.ts`](packages/daemon/infer.ts) |
 | **Verify** | **Verify & Retry Loop** | `(goal, condition?, requireVerify, maxAttempts)` | `PlanActVerifyResult { success, verified, attempts }` | [`packages/core/agent/agent-runtime.ts`](packages/core/agent/agent-runtime.ts) |
 
+### 🧠 Decision Model: Frozen-Embedding + Tiny Classifier Head (`head_v2`)
+
+The Node decision model (`packages/core/ai/decision-model.ts`) scores candidates with a frozen-embedding + tiny classifier head, ON by default:
+
+* **Head:** `head_v2` — a tiny classifier over frozen `Xenova/bge-small-en-v1.5` embeddings. fp32 (`models/kevin-head-v2/head_v2_fp32.onnx`) is the default; the q8 head ships pinned but is never the default.
+* **Gate v3 (sealed test, ran once):** head top-1 **0.8810** vs cosine-only **0.6429** (+23.81pp); action accuracy **0.8875** vs heuristic **0.6469**; warm cache-miss p95 **79.87 ms**; cold-start median **1906.5 ms**.
+* **Disable:** `KEVIN_HEAD=0` (or `'false'`) turns the head off — output is bit-identical to the old cosine-only path. `KEVIN_HEAD=1` forces it on.
+* **Pinned weights:** the encoder (`models/Xenova/bge-small-en-v1.5/`) and head ship as pinned ONNX files in the repo (33.70 MiB bundle). No unpinned remote model fetch happens on the default path.
+* **Scope:** the head applies to the bge-small encoder only; transport clients stay head-off unless explicitly enabled.
+
 ---
 
 ## 📦 Monorepo Packages
@@ -415,7 +425,7 @@ kevin/
 ├── packages/
 │   ├── core/                  # @kevin/core: Pure 8-box engine (zero DOM / zero platform deps)
 │   │   ├── agent/             # Plan decomposer, context memory, state coordinator
-│   │   ├── ai/                # Decision scoring logic (laya-onnx, kev-0.6b, RLCD)
+│   │   ├── ai/                # Decision scoring logic (laya-onnx, kev-0.6b, RLCD, head_v2)
 │   │   ├── perception/        # Onyx candidate filter & DOM/Accessibility extractor
 │   │   ├── security/          # Risk classification & prompt-injection sanitization
 │   │   ├── actions/           # Strict Action schema validator & engine interface
@@ -445,7 +455,7 @@ kevin/
 ├── src/                       # Symlink-style mirror of packages/core/ (root-level convenience)
 ├── harness/                   # Live in-browser WebGPU test harness
 ├── scripts/                   # Model conversion & benchmark runner (benchmark-agent.ts)
-└── tests/                     # 29+ automated test suites (.ts)
+└── tests/                     # 36 automated test suites (.ts)
 ```
 
 ---
@@ -486,7 +496,7 @@ yarn run benchmark
 yarn run verify
 ```
 
-### Verified Test Suites (202 tests passing via pnpm verify):
+### Verified Test Suites (256 tests passing via pnpm verify):
 * **Real-Browser Headless Chrome E2E:** `tests/playwright-e2e.test.ts`
 * **MCP Protocol Server & Tools:** `tests/mcp-server.test.ts`
 * **WebSocket Daemon & Bridge:** `tests/daemon-bridge.test.ts`
@@ -494,6 +504,7 @@ yarn run verify
 * **Playwright Agent Lifecycle:** `tests/playwright-agent.test.ts`
 * **Pure LLD 8-Box Contracts:** `tests/pure-contracts.test.ts`
 * **System 1 Decision Models:** `tests/decision-model.test.ts`
+* **Frozen-Embedding + Classifier Head (head_v2):** `tests/decision-head.test.ts`
 * **Onyx Multi-Factor Ranker:** `tests/decision-engine.test.ts`
 * **Compound Goal Decomposer:** `tests/plan-decomposer.test.ts`
 * **Context Memory & Entity Resolution:** `tests/context-memory.test.ts`
@@ -503,7 +514,7 @@ yarn run verify
 * **WebMCP In-Page Tool Discovery:** `tests/webmcp.test.ts`
 * **WebGPU Model Loader:** `tests/webgpu-loading.test.ts`
 * **Agent Harness End-to-End Scenarios:** `tests/agent-harness.test.ts`
-* *(plus 13 additional model, harness, validation, and component suites)*
+* *(plus 19 additional model, harness, validation, and component suites)*
 
 ---
 
